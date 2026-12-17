@@ -7,12 +7,13 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::ui::{text, theme};
+use crate::ui::text;
+use crate::ui::theme::Theme;
 
 const BRAND: &str = "Naskah";
 const MIN_SUMMARY_WIDTH: u16 = 40;
 
-pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
+pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -40,15 +41,15 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut spans = vec![Span::styled(
         text::truncate_right(BRAND, left_width as usize),
-        theme::brand(),
+        theme.brand(),
     )];
     if !breadcrumb.is_empty() {
         spans.push(Span::raw("  "));
         let (head, tail) = text::split_last_segment(&breadcrumb);
         if !head.is_empty() {
-            spans.push(Span::styled(head.to_owned(), theme::breadcrumb_dim()));
+            spans.push(Span::styled(head.to_owned(), theme.breadcrumb_dim()));
         }
-        spans.push(Span::styled(tail.to_owned(), theme::breadcrumb()));
+        spans.push(Span::styled(tail.to_owned(), theme.breadcrumb()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), left);
 
@@ -59,7 +60,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             ..area
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(summary, theme::summary())).alignment(Alignment::Right),
+            Paragraph::new(Span::styled(summary, theme.summary())).alignment(Alignment::Right),
             summary_area,
         );
     }
@@ -77,15 +78,6 @@ fn summary(app: &App, position: usize, total: usize) -> String {
     if !app.visual && !app.selection.is_empty() {
         parts.push(format!("{} sel", app.selection.len()));
     }
-    parts.push(note_label(app.note_count()));
-    parts.push(format!("{position}/{total}"));
+    parts.push(format!("{position} of {total}"));
     parts.join(" · ")
-}
-
-fn note_label(count: usize) -> String {
-    if count == 1 {
-        "1 note".to_owned()
-    } else {
-        format!("{count} notes")
-    }
 }

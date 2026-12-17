@@ -10,6 +10,7 @@ pub mod editor;
 pub mod error;
 pub mod files;
 pub mod images;
+pub mod note_meta;
 pub mod reader;
 pub mod svg;
 pub mod ui;

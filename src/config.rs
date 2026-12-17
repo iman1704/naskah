@@ -1,5 +1,6 @@
-//! Load Naskah's configuration file and resolve the notes directory, editor
-//! command, and remote-image switch.
+//! Load Naskah's configuration file, install the example theme template, and
+//! resolve the notes directory, editor command, remote-image switch, and color
+//! theme.
 
 use std::env;
 use std::fs;
@@ -8,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::ui::theme::{Theme, ThemeError};
+
+const EXAMPLE_THEME: &str = include_str!("../themes/example/theme.toml");
 
 const DEFAULT_CONTENT: &str = "\
 # Naskah configuration.
@@ -20,6 +25,10 @@ editor = \"\"
 
 # Fetch images referenced by http/https URLs. Local images still render.
 fetch_remote_images = true
+
+# Theme name. Loads themes/<name>/theme.toml next to this file. Empty or
+# \"default\" uses the built-in palette.
+theme = \"\"
 ";
 
 /// Raw TOML values. Unknown keys are ignored.
@@ -30,6 +39,7 @@ struct RawConfig {
     editor: String,
     #[serde(default = "default_true")]
     fetch_remote_images: bool,
+    theme: String,
 }
 
 impl Default for RawConfig {
@@ -38,6 +48,7 @@ impl Default for RawConfig {
             notes_dir: String::new(),
             editor: String::new(),
             fetch_remote_images: true,
+            theme: String::new(),
         }
     }
 }
@@ -55,6 +66,8 @@ pub struct Config {
     pub editor: Option<String>,
     /// Whether images referenced by `http`/`https` URLs may be fetched.
     pub fetch_remote_images: bool,
+    /// Active color theme, loaded once from `themes/<name>/theme.toml`.
+    pub theme: Theme,
 }
 
 impl Config {
@@ -87,7 +100,11 @@ impl Config {
             notes_dir,
             editor,
             fetch_remote_images,
+            theme,
         } = read_or_create(path)?;
+
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        install_example_theme(config_dir)?;
 
         let editor = {
             let configured = editor.trim();
@@ -105,6 +122,7 @@ impl Config {
             notes_dir: resolve_notes_dir(notes_dir.trim(), cwd, home)?,
             editor,
             fetch_remote_images,
+            theme: Theme::load(config_dir, &theme)?,
         })
     }
 }
@@ -139,6 +157,23 @@ pub enum ConfigError {
         source: io::Error,
     },
 
+    #[error(
+        "could not create the example theme directory {}: {source}",
+        .path.display()
+    )]
+    CreateExampleThemeDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("could not write the example theme file {}: {source}", .path.display())]
+    WriteExampleTheme {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("could not parse the config file {}: {source}", .path.display())]
     Parse {
         path: PathBuf,
@@ -148,6 +183,9 @@ pub enum ConfigError {
 
     #[error("could not expand `~` because HOME is not set")]
     NoHome,
+
+    #[error(transparent)]
+    Theme(#[from] ThemeError),
 }
 
 /// Build the standard config path from XDG and home values.
@@ -195,6 +233,23 @@ fn create_default_file(path: &Path) -> Result<(), ConfigError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Write the bundled theme template to `<config_dir>/themes/example/theme.toml`.
+///
+/// The example is reference material, so it is refreshed on every config load
+/// to stay in step with the installed Naskah version. Any existing file at
+/// that path is replaced.
+fn install_example_theme(config_dir: &Path) -> Result<(), ConfigError> {
+    let directory = config_dir.join("themes").join("example");
+    fs::create_dir_all(&directory).map_err(|source| ConfigError::CreateExampleThemeDir {
+        path: directory.clone(),
+        source,
+    })?;
+
+    let path = directory.join("theme.toml");
+    fs::write(&path, EXAMPLE_THEME)
+        .map_err(|source| ConfigError::WriteExampleTheme { path, source })
 }
 
 fn parse(path: &Path, contents: &str) -> Result<RawConfig, ConfigError> {
@@ -262,5 +317,26 @@ mod tests {
             config_path_from(None, None),
             Err(ConfigError::NoConfigDir)
         ));
+    }
+
+    #[test]
+    fn installs_and_refreshes_the_example_theme() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config_path = temp.path().join("naskah/naskah.toml");
+        let cwd = temp.path().join("notes");
+        let theme_path = temp.path().join("naskah/themes/example/theme.toml");
+
+        Config::load_from(&config_path, &cwd, None, None).expect("first load");
+        assert_eq!(
+            fs::read_to_string(&theme_path).expect("read installed example theme"),
+            include_str!("../themes/example/theme.toml")
+        );
+
+        fs::write(&theme_path, "stale example").expect("replace example theme");
+        Config::load_from(&config_path, &cwd, None, None).expect("second load");
+        assert_eq!(
+            fs::read_to_string(&theme_path).expect("read refreshed example theme"),
+            include_str!("../themes/example/theme.toml")
+        );
     }
 }

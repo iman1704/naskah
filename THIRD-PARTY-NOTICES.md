@@ -1,6 +1,15 @@
 # Third-Party Notices
 
-## pulldown-cmark-mdcat 2.19.0
+## serde_yaml 0.9.34+deprecated
+
+- **Repository:** [dtolnay/serde-yaml](https://github.com/dtolnay/serde-yaml)
+- **Used as:** an unmodified crates.io dependency for parsing YAML front matter
+- **License:** MIT OR Apache-2.0
+- **Copyright:** David Tolnay <dtolnay@gmail.com>
+- **License texts:** https://opensource.org/license/mit and
+  https://www.apache.org/licenses/LICENSE-2.0
+
+## pulldown-cmark-mdcat 2.21.0
 
 - **Repository:** [BIRSAx2/mdcat] (continuation of the original mdcat by Sebastian Wiesner)
 - **Used as:** an unmodified crates.io dependency for markdown rendering
@@ -14,6 +23,22 @@
 Naskah does not vendor or modify this library's source; the dependency is used
 as published. Portions of Naskah's image handling were written with reference
 to mdcat's terminal rendering behaviour.
+
+## anstyle 1.0.14
+
+- **Repository:** [rust-cli/anstyle](https://github.com/rust-cli/anstyle)
+- **Used as:** an unmodified crates.io dependency for mdcat theme styles
+- **License:** MIT OR Apache-2.0
+- **License texts:** https://opensource.org/license/mit and
+  https://www.apache.org/licenses/LICENSE-2.0
+
+## syntect 5.3.0
+
+- **Repository:** [trishume/syntect](https://github.com/trishume/syntect)
+- **Used as:** an unmodified crates.io dependency for code-block syntax theming
+- **License:** MIT
+- **Copyright:** Tristan Hume <tristan@thume.ca>
+- **License text:** https://opensource.org/license/mit
 
 The MIT license covering Naskah's original code does not replace or supersede
 the licenses applicable to third-party components.

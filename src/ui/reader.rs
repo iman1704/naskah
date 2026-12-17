@@ -7,7 +7,8 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::reader::{self, Reader};
-use crate::ui::{text, theme};
+use crate::ui::text;
+use crate::ui::theme::Theme;
 
 const BRAND: &str = "Naskah";
 const PERCENT_GAP: u16 = 2;
@@ -30,7 +31,13 @@ pub fn content_rect(area: Rect) -> Rect {
 /// `error` is the browser `error` or `watcher_error` to show in the help row
 /// while the reader is open; the browser message row is hidden behind the
 /// reader, so without this watch and editor failures would be invisible.
-pub fn draw(frame: &mut Frame, reader: &mut Reader, error: Option<&str>, area: Rect) {
+pub fn draw(
+    frame: &mut Frame,
+    reader: &mut Reader,
+    theme: &Theme,
+    error: Option<&str>,
+    area: Rect,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -47,6 +54,7 @@ pub fn draw(frame: &mut Frame, reader: &mut Reader, error: Option<&str>, area: R
     draw_header(
         frame,
         reader,
+        theme,
         Rect {
             x: column.x,
             width: column.width,
@@ -57,6 +65,7 @@ pub fn draw(frame: &mut Frame, reader: &mut Reader, error: Option<&str>, area: R
     draw_help(
         frame,
         error,
+        theme,
         Rect {
             x: column.x,
             width: column.width,
@@ -65,7 +74,7 @@ pub fn draw(frame: &mut Frame, reader: &mut Reader, error: Option<&str>, area: R
     );
 }
 
-fn draw_header(frame: &mut Frame, reader: &Reader, area: Rect) {
+fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
     if area.width == 0 {
         return;
     }
@@ -84,14 +93,14 @@ fn draw_header(frame: &mut Frame, reader: &Reader, area: Rect) {
     let path_width = left_width.saturating_sub(brand_width + gap) as usize;
     let path = text::truncate_left(&text::display_path(reader.path()), path_width);
 
-    let mut spans = vec![Span::styled(BRAND, theme::brand())];
+    let mut spans = vec![Span::styled(BRAND, theme.brand())];
     if !path.is_empty() {
         spans.push(Span::raw("  "));
         let (head, tail) = text::split_last_segment(&path);
         if !head.is_empty() {
-            spans.push(Span::styled(head.to_owned(), theme::breadcrumb_dim()));
+            spans.push(Span::styled(head.to_owned(), theme.breadcrumb_dim()));
         }
-        spans.push(Span::styled(tail.to_owned(), theme::breadcrumb()));
+        spans.push(Span::styled(tail.to_owned(), theme.breadcrumb()));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)),
@@ -108,7 +117,7 @@ fn draw_header(frame: &mut Frame, reader: &Reader, area: Rect) {
             ..area
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(percent, theme::summary())).alignment(Alignment::Right),
+            Paragraph::new(Span::styled(percent, theme.summary())).alignment(Alignment::Right),
             percent_area,
         );
     }
@@ -131,28 +140,28 @@ fn draw_content(frame: &mut Frame, reader: &mut Reader, area: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame, error: Option<&str>, area: Rect) {
+fn draw_help(frame: &mut Frame, error: Option<&str>, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
     if let Some(error) = error {
         let message = text::truncate_right(&format!("! {error}"), area.width as usize);
-        frame.render_widget(Paragraph::new(Span::styled(message, theme::error())), area);
+        frame.render_widget(Paragraph::new(Span::styled(message, theme.error())), area);
         return;
     }
 
     let line = Line::from(vec![
-        Span::styled("j/k", theme::help_key()),
-        Span::styled(" scroll", theme::help_text()),
-        Span::styled("  PgUp/PgDn", theme::help_key()),
-        Span::styled(" page", theme::help_text()),
-        Span::styled("  g/G", theme::help_key()),
-        Span::styled(" top/bottom", theme::help_text()),
-        Span::styled("  e", theme::help_key()),
-        Span::styled(" edit", theme::help_text()),
-        Span::styled("  q/h/esc", theme::help_key()),
-        Span::styled(" back", theme::help_text()),
+        Span::styled("j/k", theme.help_key()),
+        Span::styled(" scroll", theme.help_text()),
+        Span::styled("  PgUp/PgDn", theme.help_key()),
+        Span::styled(" page", theme.help_text()),
+        Span::styled("  g/G", theme.help_key()),
+        Span::styled(" top/bottom", theme.help_text()),
+        Span::styled("  e", theme.help_key()),
+        Span::styled(" edit", theme.help_text()),
+        Span::styled("  q/h/esc", theme.help_key()),
+        Span::styled(" back", theme.help_text()),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }

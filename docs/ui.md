@@ -8,21 +8,23 @@ Renders the browser or the reader from `App` state with ratatui. Every draw is a
 
 ## What it handles
 
-- Browser screen: four layout regions — header, message row, list, and status/help row.
-- Header brand, home-shortened left-truncated breadcrumb with the parent directories dimmed and the final segment brighter, and a dimmed right-aligned note count and cursor position.
-- Grouped `FOLDERS`/`NOTES` list with section labels, a gap between groups, cursor rail, two-cell glyph gutter plus two-space entry offset (entry titles sit one cell further right than the section text), bold lifted-slate cursor tint, bold selected-row tint, folder and note styles, and relative dates. Folders use `FOLDER` normally and the brighter `SELECTED_FOLDER` on the cursor or a selected row.
+- Browser screen: six layout regions — header, message row, list, footer divider rule, footer context line, and hotkey help row. The footer takes the last three rows and the list takes the remaining height.
+- Header brand, home-shortened left-truncated breadcrumb with the parent directories dimmed and the final segment brighter, and a dimmed right-aligned cursor position over the total entry count (`9 of 13`).
+- Grouped `FOLDERS`/`NOTES` list with section labels, a gap between groups, entry counts and a dim rule to the right edge of the section header, cursor rail, two-cell glyph gutter plus two-space entry offset (entry titles sit one cell further right than the section text), bold lifted-slate cursor tint, bold selected-row tint, folder and note styles, and relative dates. The section count is the number of entries in that group. Folder rows start with a `▸` in the folder color and note rows with a muted `≡`. The cursor row shows its rail plus glyph; a selection or clipboard marker occupies the second cell instead and drops the glyph. On other rows the marker fills the first gutter cell and drops the glyph. The cursor row's title, glyph, description, and right-hand meta use the cursor foreground and bold style. Folders use the `folder` token normally and the brighter `selected_folder` token on a selected non-cursor row.
+- Note descriptions from the loaded metadata follow the title after two spaces in muted text and are clipped with `…` to the width the full title leaves; the description is dropped rather than shortening the title. Right-hand metadata sits against the right edge in shared columns. The folder preview name column is as wide as the longest latest-note name among the currently visible folder rows, capped at 16 cells; longer names are truncated with `…`, and names are right-aligned so every `·` falls in the same column. The age column is a fixed four cells and right-aligned; note ages use that same column, so ages in both sections share one right edge. A folder with no preview leaves that side blank. Descriptions drop below 72 columns, folder previews below 56, dates below 44, and section counts/rules below 32, in that order; titles truncate with `…` only once an optional column no longer fits. The cursor row's right-hand meta uses the cursor style instead of the date style.
 - Selection and clipboard indicators: a `✓` for selected entries, `⧉` for copied and `✂` for cut entries. Clipboard icons take precedence over `✓`. The cursor owns the first gutter cell, so the icon moves to the second cell on the cursor row.
-- Header summary of visual mode (`VISUAL`), clipboard (`copy <n>`/`cut <n>`), and selection (`<n> sel`) before the note count and cursor position.
-- Visual-mode status row (`VISUAL · j/k extend · v commit · esc cancel`).
-- Prompt row: the `New note: `, `New folder: `, or `Rename: ` label with the typed value, a block cursor, and a dim `note.md`/`folder` placeholder while empty.
-- Trash confirmation row (`Trash "name"? (y/N)`).
+- Header summary of visual mode (`VISUAL`), clipboard (`copy <n>`/`cut <n>`), and selection (`<n> sel`) before the cursor position and total entry count.
+- Footer context row: normally describes the cursor entry — a folder's `▸ name/` with its direct visible child counts (`1 folder · 2 notes`) and `Enter to open` hint, or a note's `≡ name.md` with its word count and reading time and an `Enter to read` hint. Metadata comes from the app's loaded note metadata; counts come from the folder entry. Unavailable metadata is omitted. The hint is dropped first when both sides cannot fit, then the left text is truncated with `…`; an empty listing leaves the row blank.
+- Footer context takes prompts, confirmations, visual mode, and status before falling back to the cursor context, in that priority: the `New note: `, `New folder: `, or `Rename: ` prompt with its typed value, block cursor, and placeholder; `Trash "name"? (y/N)`; `VISUAL · j/k extend · v commit · esc cancel`; and operation status. The hotkey help line stays visible underneath all of them.
+- Full-width footer divider rule drawn above the context line.
 - Full key reference in the `?` overlay.
-- Relative dates: `Today`, `Yesterday`, a weekday for the last week, then a short date. Dates are omitted on narrow terminals.
+- Age labels: `now` under a minute, then `{n}m` for minutes, `{n}h` for hours, `{n}d` for 1–6 days, `{n}w` for 7–29 days (`4w` at 28–29 days), `{n}mo` for 30–364 days calculated by whole 30-day months and capped at `11mo`, and `{n}y` from 365 days using whole 365-day years. Elapsed units are floored, and future timestamps clamp to `now`. Dates are omitted on narrow terminals.
 - Empty state: `no markdown notes here — a new note · A new folder`.
-- Default help bar, operation status, and the error row under the header (validation, editor, and watcher errors share the row; validation takes precedence).
+- Always-visible default help bar, and the error row under the header (validation, editor, and watcher errors share the row; validation takes precedence).
 - Centered `?` help overlay with the current key bindings.
-- Reader screen: a centered reading column capped at 100 cells, a header with the brand, home-shortened note path with the parent directories dimmed and the filename brighter, and a dimmed scroll percentage, the markdown text scrolled to the reading position (a stateful image widget with Kitty graphics when the note has a picker, otherwise a plain paragraph), and a help row with the reader keys including `e` edit and `q/h/esc` back. When `App::error` or `App::watcher_error` is set, the help row shows `! <error>` in the error style instead of the keys, truncated to the column width. `content_rect` exposes the column rectangle so the event loop can paint Zellij images at the same coordinates.
+- Reader screen: a centered reading column capped at 100 cells, a header with the brand, home-shortened note path with the parent directories dimmed and the filename brighter, and a dimmed scroll percentage, the markdown text scrolled to the reading position (a stateful image widget with Kitty graphics when the note has a picker, otherwise a plain paragraph), and a help row with the reader keys including `e` edit and `q/h/esc` back. The markdown body uses the `[reader]` markdown colors from the active theme and, when a `[syntax]` table is set, a generated syntect code-block theme; otherwise mdcat's built-in defaults are used. When `App::error` or `App::watcher_error` is set, the help row shows `! <error>` in the error style instead of the keys, truncated to the column width. `content_rect` exposes the column rectangle so the event loop can paint Zellij images at the same coordinates.
 - Width-aware truncation that respects grapheme clusters and wide characters, and home-shortened path display.
+- Color theme: the active `Theme` owned by `App` supplies every shared style token for the browser, reader chrome, help overlay, prompts, and the error row. `Theme::default()` reproduces the built-in UI palette and modifiers; a loaded theme can override any color and, optionally, set the base `background`/`foreground` used to fill the whole frame before drawing. The reader body has its own tokens: `[reader]` colors for markdown elements (defaults match mdcat's dark theme) and an optional `[syntax]` palette that builds a syntect theme for fenced code blocks (when absent, mdcat's default highlighter is kept).
 - Choosing the reader screen whenever `App::reader` is set; otherwise the browser.
 
 ## What it does not handle
@@ -34,9 +36,14 @@ Renders the browser or the reader from `App` state with ratatui. Every draw is a
 
 - `ratatui` — layout, widgets, styles, and the frame.
 - `crate::reader` — rendered markdown and scroll state for the reader screen.
-- `chrono` — local relative date labels.
+- `crate::note_meta` — word count and reading-time labels for the footer.
+- `chrono` — local calendar dates for the date labels.
 - `unicode-width` — display widths for truncation and padding.
 - `unicode-segmentation` — grapheme-aware truncation.
+- `serde` / `toml` — parse a `theme.toml` color file.
+- `thiserror` — typed theme-loading errors.
+- `anstyle` — build mdcat's markdown theme styles.
+- `syntect` — build the code-block syntax theme.
 
 ## Public API
 
@@ -48,6 +55,8 @@ The submodules are also public for focused testing and reuse:
 
 ```rust
 pub mod browser;
+pub mod date;
+pub mod footer;
 pub mod header;
 pub mod help;
 pub mod layout;
@@ -57,13 +66,15 @@ pub mod text;
 pub mod theme;
 ```
 
-- `layout::split(area)` divides the browser frame into `Areas { header, message, list, status }`.
-- `reader::draw(frame, reader, error, area)` draws the reader screen; the reader text, scroll state, and image widget come from `crate::reader::Reader` (mutable for the stateful image widget), and `error` is the browser `error` or `watcher_error` shown in the help row.
-- `prompt::draw_prompt(frame, prompt, area)` renders the status-row input; `prompt::draw_confirm(frame, confirm, area)` renders the trash question.
+- `layout::split(area)` divides the browser frame into `Areas { header, message, list, footer }`, where `footer` is `FooterAreas { rule, context, help }`.
+- `browser::draw(frame, app, theme, area)`, `header::draw(frame, app, theme, area)`, and `footer::draw(frame, app, theme, footer_areas)` draw the browser with the active `Theme`; `help::draw(frame, theme, area)` draws the overlay.
+- `reader::draw(frame, reader, theme, error, area)` draws the reader screen; the reader text, scroll state, and image widget come from `crate::reader::Reader` (mutable for the stateful image widget), and `error` is the browser `error` or `watcher_error` shown in the help row.
+- `prompt::draw_prompt(frame, prompt, theme, area)` renders the context-row input; `prompt::draw_confirm(frame, confirm, theme, area)` renders the trash question.
+- `date::label(modified)` formats a `SystemTime` against the current local time; `date::label_at(modified, now)` accepts an explicit local `now` for tests.
 - `text::truncate_right(text, max_width)` and `text::truncate_left(text, max_width)` return strings that fit the given cell width and end or start with `…` when shortened.
 - `text::display_path(path)` shortens a path under the home directory to `~` form.
 - `text::split_last_segment(display)` splits a display path into its parent head (including the trailing `/`) and its final segment for two-tone breadcrumb rendering.
-- `theme` contains style tokens drawn from the Tokyo Night // WOPR palette (`wargames-tokyonight-color-palette.md`): `breadcrumb` is the editor foreground, `breadcrumb_dim`/`summary`/`section`/`date` use the dim comment slate, and `summary` stays dimmed. `cursor_row` is bold terminal-white on terminal-black navy (`#1e2742`), `multi_row` is bold on editor-background night (`#0a0f1e`), `selected_folder`/`brand`/`help_key` use terminal cyan (`#5ac8ff`), `marker`/`status`/`empty_key` use terminal green (`#5cffc6`), and `warning` uses terminal yellow (`#ffcc66`).
+- `theme::Theme` holds the semantic UI color tokens (`accent`, `folder`, `date`, `section`, `summary`, `breadcrumb`, `breadcrumb_dim`, `status`, `error`, `empty`, `empty_key`, `help_text`, `help_key`, `help_border`, `cursor_bg`, `cursor_fg`, `multi_bg`, `selected_folder`, `marker`, `warning`, `placeholder`, and optional `background`/`foreground`), the markdown colors in `reader: ReaderTheme`, and optional `syntax: Option<SyntaxTheme>` code colors, plus style helpers such as `brand()`, `section()`, `cursor_row()`, and `date()`. `Theme::default()` is the built-in Tokyo Night // WOPR palette (`wargames-tokyonight-color-palette.md`) with the same modifiers as before: `breadcrumb` is the editor foreground, `breadcrumb_dim`/`summary`/`section`/`date` use the dim comment slate, `cursor_row` is bold terminal-white on terminal-black navy (`#1e2742`), `multi_row` is bold on editor-background night (`#0a0f1e`), `selected_folder`/`brand`/`help_key` use terminal cyan (`#5ac8ff`), `marker`/`status`/`empty_key` use terminal green (`#5cffc6`), and `warning` uses terminal yellow (`#ffcc66`). `ReaderTheme`'s ANSI defaults reproduce mdcat's `Theme::dark()`; `SyntaxTheme` holds the Solarized-derived defaults used when `[syntax]` is present. `Theme::load(config_dir, name)` reads `themes/<name>/theme.toml`; an empty name or `"default"` selects the built-in theme without reading a file, other names must be a single directory name, missing tokens fall back to the defaults, unknown keys are ignored, and colors must be `#rrggbb`. `Theme::base()` returns the optional frame colors and `Theme::reader_render_theme()` builds the `ReaderRenderTheme { mdcat, syntax }` pair for `crate::reader`. Theme errors (`ThemeError`) name the theme file.
 
 ## Example
 

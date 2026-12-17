@@ -5,9 +5,9 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::ui::theme;
+use crate::ui::theme::Theme;
 
-pub fn draw(frame: &mut Frame, area: Rect) {
+pub fn draw(frame: &mut Frame, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -27,37 +27,38 @@ pub fn draw(frame: &mut Frame, area: Rect) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::help_border())
-        .title(Line::from(Span::styled(" Help ", theme::help_title())));
+        .border_style(theme.help_border())
+        .title(Line::from(Span::styled(" Help ", theme.help_title())));
 
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(help_lines()).block(block), popup);
+    frame.buffer_mut().set_style(popup, theme.base());
+    frame.render_widget(Paragraph::new(help_lines(theme)).block(block), popup);
 }
 
-fn help_lines() -> Vec<Line<'static>> {
+fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     vec![
-        line("j / ↓", "move down"),
-        line("k / ↑", "move up"),
-        line("PgDn / PgUp", "page down / up"),
-        line("g / G", "top / bottom"),
-        line("h / ← / ⌫", "parent folder"),
-        line("l / → / enter", "open folder"),
-        line("space", "select entry"),
-        line("v", "visual range"),
-        line("y / x", "copy / cut"),
-        line("p", "paste"),
-        line("d", "trash"),
-        line("a / A", "new note / folder"),
-        line("R", "rename"),
-        line("esc", "clear selection"),
-        line("?", "close help"),
-        line("q", "quit"),
+        line("j / ↓", "move down", theme),
+        line("k / ↑", "move up", theme),
+        line("PgDn / PgUp", "page down / up", theme),
+        line("g / G", "top / bottom", theme),
+        line("h / ← / ⌫", "parent folder", theme),
+        line("l / → / enter", "open folder", theme),
+        line("space", "select entry", theme),
+        line("v", "visual range", theme),
+        line("y / x", "copy / cut", theme),
+        line("p", "paste", theme),
+        line("d", "trash", theme),
+        line("a / A", "new note / folder", theme),
+        line("R", "rename", theme),
+        line("esc", "clear selection", theme),
+        line("?", "close help", theme),
+        line("q", "quit", theme),
     ]
 }
 
-fn line(key: &str, description: &str) -> Line<'static> {
+fn line(key: &str, description: &str, theme: &Theme) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{key:<15}"), theme::help_key()),
-        Span::styled(description.to_owned(), theme::help_text()),
+        Span::styled(format!("{key:<15}"), theme.help_key()),
+        Span::styled(description.to_owned(), theme.help_text()),
     ])
 }

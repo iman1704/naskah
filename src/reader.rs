@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::images::{ImageStore, collect_assets, resolve_reference};
+use crate::ui::theme::{ReaderRenderTheme, Theme};
 use crate::zellij_images::{ZellijImages, marker_line};
 use pulldown_cmark::{Event, Parser, Tag};
 use pulldown_cmark_mdcat::ratatui::{
@@ -51,6 +52,7 @@ pub struct Reader {
     /// Rendered line count including image overlay rows.
     lines: usize,
     environment: Option<Environment>,
+    render_theme: ReaderRenderTheme,
     images: ImageStore,
     picker: Option<ImagePicker>,
     widget: MdcatWidgetState,
@@ -84,7 +86,12 @@ struct LoadedNote {
 }
 
 /// Read `path` and render it for a column `width` cells wide.
-fn load(path: &Path, width: u16, images: ImageStore) -> Result<LoadedNote, ReaderError> {
+fn load(
+    path: &Path,
+    width: u16,
+    images: ImageStore,
+    render_theme: &ReaderRenderTheme,
+) -> Result<LoadedNote, ReaderError> {
     let source = fs::read_to_string(path).map_err(|source| ReaderError::Read {
         path: path.to_path_buf(),
         source,
@@ -92,7 +99,7 @@ fn load(path: &Path, width: u16, images: ImageStore) -> Result<LoadedNote, Reade
     let source = unique_image_alts(&source);
     let environment = render_environment(path);
     let width = width.max(1);
-    let content = render(environment.as_ref(), &source, width)?;
+    let content = render(environment.as_ref(), &source, width, render_theme)?;
     Ok(LoadedNote {
         path: path.to_path_buf(),
         source,
@@ -117,7 +124,23 @@ impl Reader {
         picker: Option<ImagePicker>,
         images: ImageStore,
     ) -> Result<Self, ReaderError> {
-        let loaded = load(path, width, images)?;
+        Self::open_with_theme(path, width, viewport, picker, images, &Theme::default())
+    }
+
+    /// Read `path` and render it with the active `theme`.
+    ///
+    /// This is [`Reader::open`] with the markdown and syntax colors supplied
+    /// by the UI theme instead of mdcat's built-in defaults.
+    pub fn open_with_theme(
+        path: &Path,
+        width: u16,
+        viewport: usize,
+        picker: Option<ImagePicker>,
+        images: ImageStore,
+        theme: &Theme,
+    ) -> Result<Self, ReaderError> {
+        let render_theme = theme.reader_render_theme();
+        let loaded = load(path, width, images, &render_theme)?;
         let lines = loaded.content.lines.len();
         let reader = Self {
             path: loaded.path,
@@ -128,6 +151,7 @@ impl Reader {
             scroll: 0,
             lines,
             environment: loaded.environment,
+            render_theme,
             images: loaded.images,
             picker,
             widget: MdcatWidgetState::new(),
@@ -150,7 +174,23 @@ impl Reader {
         cell: (u16, u16),
         images: ImageStore,
     ) -> Result<Self, ReaderError> {
-        let loaded = load(path, width, images)?;
+        Self::open_zellij_with_theme(path, width, viewport, cell, images, &Theme::default())
+    }
+
+    /// Read `path` for Zellij and render it with the active `theme`.
+    ///
+    /// This is [`Reader::open_zellij`] with the markdown and syntax colors
+    /// supplied by the UI theme instead of mdcat's built-in defaults.
+    pub fn open_zellij_with_theme(
+        path: &Path,
+        width: u16,
+        viewport: usize,
+        cell: (u16, u16),
+        images: ImageStore,
+        theme: &Theme,
+    ) -> Result<Self, ReaderError> {
+        let render_theme = theme.reader_render_theme();
+        let loaded = load(path, width, images, &render_theme)?;
         let mut reader = Self {
             path: loaded.path,
             source: loaded.source,
@@ -160,6 +200,7 @@ impl Reader {
             scroll: 0,
             lines: 0,
             environment: loaded.environment,
+            render_theme,
             images: loaded.images,
             picker: None,
             widget: MdcatWidgetState::new(),
@@ -236,7 +277,12 @@ impl Reader {
         self.viewport = viewport;
 
         if width != self.width {
-            self.content = render(self.environment.as_ref(), &self.source, width)?;
+            self.content = render(
+                self.environment.as_ref(),
+                &self.source,
+                width,
+                &self.render_theme,
+            )?;
             self.width = width;
             if self.zellij.is_some() {
                 let base_url = self.base_url();
@@ -271,7 +317,12 @@ impl Reader {
             source,
         })?;
         let source = unique_image_alts(&source);
-        self.content = render(self.environment.as_ref(), &source, self.width)?;
+        self.content = render(
+            self.environment.as_ref(),
+            &source,
+            self.width,
+            &self.render_theme,
+        )?;
         self.source = source;
         self.prefetch_images();
         let base_url = self.base_url();
@@ -305,7 +356,12 @@ impl Reader {
         if self.zellij.is_some() {
             let ratio = self.ratio();
             let anchor = self.capture_anchor();
-            self.content = render(self.environment.as_ref(), &self.source, self.width)?;
+            self.content = render(
+                self.environment.as_ref(),
+                &self.source,
+                self.width,
+                &self.render_theme,
+            )?;
             let base_url = self.base_url();
             if let Some(painter) = self.zellij.as_mut() {
                 painter.reflow_at_width(
@@ -335,6 +391,7 @@ impl Reader {
             &self.images,
             self.width,
             self.picker.as_ref(),
+            &self.render_theme,
         );
         self.widget.set_scroll(self.clamped_scroll());
         let widget = MdcatWidget::with_renderer(self.source.as_str(), renderer);
@@ -552,8 +609,12 @@ fn image_renderer<'r>(
     resources: &'r dyn ResourceUrlHandler,
     width: u16,
     picker: Option<&'r ImagePicker>,
+    render_theme: &'r ReaderRenderTheme,
 ) -> Renderer<'r> {
-    let mut options = RenderOptions::default().width(width);
+    let mut options = RenderOptions::default()
+        .width(width)
+        .theme(render_theme.mdcat.clone())
+        .syntax_theme(render_theme.syntax.clone());
     if let Some(environment) = environment {
         options = options.environment(environment.clone());
     }
@@ -569,8 +630,12 @@ fn render(
     environment: Option<&Environment>,
     source: &str,
     width: u16,
+    render_theme: &ReaderRenderTheme,
 ) -> Result<Text<'static>, ReaderError> {
-    let mut options = RenderOptions::default().width(width);
+    let mut options = RenderOptions::default()
+        .width(width)
+        .theme(render_theme.mdcat.clone())
+        .syntax_theme(render_theme.syntax.clone());
     if let Some(environment) = environment {
         options = options.environment(environment.clone());
     }

@@ -19,6 +19,8 @@ fn entry_at(name: &str, path: &str, is_dir: bool) -> Entry {
         path: PathBuf::from(path),
         is_dir,
         modified: None,
+        preview: None,
+        children: None,
     }
 }
 
@@ -53,6 +55,8 @@ fn temp_app(names: &[&str]) -> (tempfile::TempDir, App) {
                 path: temp.path().join(folder),
                 is_dir: true,
                 modified: None,
+                preview: None,
+                children: None,
             });
         } else {
             fs::write(temp.path().join(name), "# note").expect("write note");
@@ -61,6 +65,8 @@ fn temp_app(names: &[&str]) -> (tempfile::TempDir, App) {
                 path: temp.path().join(name),
                 is_dir: false,
                 modified: None,
+                preview: None,
+                children: None,
             });
         }
     }
@@ -98,7 +104,7 @@ fn page_keys_move_by_the_viewport_height() {
             .map(|index| entry(&format!("note-{index}.md"), false))
             .collect(),
     );
-    app.resize(80, 8);
+    app.resize(80, 10);
 
     press(&mut app, KeyCode::PageDown);
     assert_eq!(app.cursor, 5);
@@ -115,13 +121,13 @@ fn scrolling_tracks_section_rows_and_resize_clamps() {
             .map(|index| entry(&format!("note-{index}.md"), false))
             .collect(),
     );
-    app.resize(80, 8);
+    app.resize(80, 10);
 
     press(&mut app, KeyCode::Char('G'));
     assert_eq!(app.cursor, 19);
     assert_eq!(app.scroll, 16);
 
-    app.resize(80, 24);
+    app.resize(80, 26);
     assert_eq!(app.scroll, 0);
 }
 
@@ -815,4 +821,127 @@ fn failed_refresh_keeps_the_listing_until_navigation() {
         reselect: None,
     });
     assert!(app.watcher_error.is_none());
+}
+
+fn write_meta_note(path: &std::path::Path, description: &str) {
+    fs::write(
+        path,
+        format!("---\ndescription: {description}\n---\n\nbody text\n"),
+    )
+    .expect("write note");
+}
+
+#[test]
+fn note_metadata_loads_only_for_notes_visible_in_the_viewport() {
+    let temp = tempfile::tempdir().expect("scratch directory");
+    for index in 0..6 {
+        write_meta_note(
+            &temp.path().join(format!("note-{index}.md")),
+            &format!("Description {index}"),
+        );
+    }
+    let entries = naskah::browser::list(temp.path()).expect("list notes");
+    let mut app = App::new(temp.path().to_path_buf(), entries);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 8,
+    });
+    let path = |index: usize| temp.path().join(format!("note-{index}.md"));
+
+    assert!(app.note_meta.cached(&path(0)).is_some());
+    assert!(app.note_meta.cached(&path(1)).is_some());
+    assert!(app.note_meta.cached(&path(2)).is_none());
+
+    press(&mut app, KeyCode::Char('G'));
+    assert!(app.note_meta.cached(&path(5)).is_some());
+    assert!(app.note_meta.cached(&path(3)).is_some());
+    assert!(app.note_meta.cached(&path(2)).is_none());
+
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    assert!(app.note_meta.cached(&path(2)).is_some());
+}
+
+#[test]
+fn note_metadata_reloads_after_changes_and_prunes_removed_paths() {
+    let temp = tempfile::tempdir().expect("scratch directory");
+    let readme = temp.path().join("README.md");
+    let other = temp.path().join("other.md");
+    write_meta_note(&readme, "Before");
+    write_meta_note(&other, "Other");
+    let entries = naskah::browser::list(temp.path()).expect("list notes");
+    let mut app = App::new(temp.path().to_path_buf(), entries);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    assert_eq!(
+        app.note_meta
+            .cached(&readme)
+            .and_then(|meta| meta.description.as_deref()),
+        Some("Before")
+    );
+    assert!(app.note_meta.cached(&other).is_some());
+
+    write_meta_note(&readme, "After change");
+    fs::remove_file(&other).expect("remove other");
+    let entries = naskah::browser::list(temp.path()).expect("list notes again");
+    app.update(Msg::RefreshLoaded {
+        dir: temp.path().to_path_buf(),
+        entries,
+    });
+
+    assert_eq!(
+        app.note_meta
+            .cached(&readme)
+            .and_then(|meta| meta.description.as_deref()),
+        Some("After change")
+    );
+    assert!(app.note_meta.cached(&other).is_none());
+}
+
+#[test]
+fn refresh_copies_updated_folder_previews_on_the_fast_path() {
+    use naskah::browser::{ChildCounts, NotePreview};
+    use std::time::SystemTime;
+
+    let now = SystemTime::now();
+    let mut folder = entry("docs", true);
+    folder.preview = Some(NotePreview {
+        title: "old".to_owned(),
+        modified: now,
+    });
+    folder.children = Some(ChildCounts {
+        folders: 0,
+        notes: 1,
+    });
+    let mut app = app_with(vec![folder]);
+
+    let mut fresh = entry("docs", true);
+    fresh.preview = Some(NotePreview {
+        title: "new".to_owned(),
+        modified: now,
+    });
+    fresh.children = Some(ChildCounts {
+        folders: 1,
+        notes: 2,
+    });
+    app.apply_refresh(std::path::Path::new("/notes"), vec![fresh]);
+
+    assert_eq!(
+        app.entries[0]
+            .preview
+            .as_ref()
+            .map(|preview| preview.title.as_str()),
+        Some("new")
+    );
+    assert_eq!(
+        app.entries[0].children,
+        Some(ChildCounts {
+            folders: 1,
+            notes: 2
+        })
+    );
 }
