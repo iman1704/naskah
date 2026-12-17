@@ -25,6 +25,7 @@ fn creates_a_missing_config_with_defaults() {
     assert!(contents.contains("notes_dir = \"\""));
     assert!(contents.contains("editor = \"\""));
     assert!(contents.contains("fetch_remote_images = true"));
+    assert!(contents.contains("theme = \"\""));
 }
 
 #[test]
@@ -126,4 +127,58 @@ fn reports_missing_home_for_tilde_paths() {
     let error = Config::load_from(&config_path, temp.path(), None, None).expect_err("missing HOME");
 
     assert!(matches!(error, ConfigError::NoHome));
+}
+
+#[test]
+fn loads_a_theme_relative_to_the_config_file() {
+    use naskah::ui::theme::Theme;
+    use ratatui::style::Color;
+
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah/naskah.toml");
+    let theme_path = temp.path().join("naskah/themes/ocean/theme.toml");
+    fs::create_dir_all(theme_path.parent().expect("theme parent")).expect("create theme dir");
+    fs::write(&theme_path, "[colors]\naccent = \"#112233\"\n").expect("write theme");
+    write_config(&config_path, "theme = \"ocean\"\n");
+
+    let config = Config::load_from(&config_path, temp.path(), None, None).expect("load config");
+
+    assert_eq!(config.theme.accent, Color::Rgb(0x11, 0x22, 0x33));
+    assert_eq!(config.theme.date, Theme::default().date);
+}
+
+#[test]
+fn an_empty_or_default_theme_uses_the_builtin_palette() {
+    use naskah::ui::theme::Theme;
+
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+
+    for contents in ["", "theme = \"\"\n", "theme = \"default\"\n"] {
+        write_config(&config_path, contents);
+        let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+        assert_eq!(config.theme, Theme::default());
+    }
+}
+
+#[test]
+fn reports_theme_errors_as_config_errors() {
+    use naskah::ui::theme::ThemeError;
+
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+
+    write_config(&config_path, "theme = \"missing\"\n");
+    let error = Config::load_from(&config_path, &cwd, None, None).expect_err("missing theme");
+    assert!(matches!(error, ConfigError::Theme(ThemeError::Read { .. })));
+    assert!(error.to_string().contains("themes/missing/theme.toml"));
+
+    write_config(&config_path, "theme = \"../escape\"\n");
+    let error = Config::load_from(&config_path, &cwd, None, None).expect_err("bad theme name");
+    assert!(matches!(
+        error,
+        ConfigError::Theme(ThemeError::InvalidName { .. })
+    ));
 }

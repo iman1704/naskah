@@ -43,7 +43,16 @@ notes_dir = ""
 editor = ""
 # Set to false to skip fetching remote images in the reader.
 fetch_remote_images = true
+# Theme name. Loads themes/<name>/theme.toml next to this file.
+# Empty or "default" uses the built-in palette.
+theme = ""
 ```
+
+Naskah also writes a commented reference theme to
+`themes/example/theme.toml` beside the config file on startup. Copy it to
+`themes/<name>/theme.toml`, edit the copy, and set `theme = "<name>"` in
+`naskah.toml`. The example file is refreshed on every startup to match the
+installed version, so don't edit it in place.
 
 Set `notes_dir` to your notes folder (e.g. `~/notes`) and `editor` to your
 preferred editor (e.g. `nvim`). If `editor` is empty, `$EDITOR` is used.
@@ -65,6 +74,7 @@ Core keys (`?` shows the full reference in-app):
 - Edit notes in your own editor.
 - File management: create, rename, copy, cut/paste, and trash (soft-delete, recoverable).
 - Multi-select with `space` and `v` for bulk operations.
+- Configurable UI and reader colour theme via `theme = "<name>"` and `themes/<name>/theme.toml`.
 
 ## Development
 
@@ -90,7 +100,6 @@ The binary is written to `target/release/naskah`.
 
 ## Roadmap
 
-- Custom colour themes
 - Remap hotkeys
 - Filter
 - Search

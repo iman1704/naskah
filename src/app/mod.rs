@@ -13,15 +13,17 @@ use std::path::PathBuf;
 
 use crate::browser::Entry;
 use crate::images::ImageStore;
+use crate::note_meta::NoteMetaCache;
 use crate::reader::{self, ImagePicker, Reader};
+use crate::ui::theme::Theme;
 use crate::zellij_images::DEFAULT_CELL;
 
 pub use clipboard::Clipboard;
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
 
-/// Rows reserved for the header, message line, and status line.
-pub const CHROME_ROWS: u16 = 3;
+/// Rows reserved for the header, message line, footer rule, context line, and help line.
+pub const CHROME_ROWS: u16 = 5;
 
 /// A labeled group in the browser list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub struct App {
     pub notes_dir: PathBuf,
     /// Sorted entries for the current directory.
     pub entries: Vec<Entry>,
+    /// Metadata loaded for notes that have been visible in the list viewport.
+    pub note_meta: NoteMetaCache,
     /// Index into `entries`.
     pub cursor: usize,
     /// First rendered list row shown in the viewport.
@@ -83,7 +87,7 @@ pub struct App {
     /// Image ids transmitted by the last Zellij paint, deleted before the
     /// next paint or when the reader closes.
     pub zellij_ids: Vec<u32>,
-    /// Transient operation status shown in the status row.
+    /// Transient operation status shown in the footer context row.
     pub status: Option<String>,
     /// Error shown in the row under the header.
     pub error: Option<String>,
@@ -101,6 +105,8 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Whether the help overlay is open.
     pub help_visible: bool,
+    /// Active color theme for the browser, reader chrome, and overlays.
+    pub theme: Theme,
     /// The last watcher or refresh failure, shown in the message row while
     /// the last good listing stays on screen. Cleared by the next successful
     /// refresh or navigation.
@@ -116,6 +122,7 @@ impl App {
             root: notes_dir.clone(),
             notes_dir,
             entries,
+            note_meta: NoteMetaCache::new(),
             cursor: 0,
             scroll: 0,
             viewport: 0,
@@ -136,6 +143,7 @@ impl App {
             prompt: None,
             confirm: None,
             help_visible: false,
+            theme: Theme::default(),
             watcher_error: None,
             should_quit: false,
         }
@@ -237,22 +245,47 @@ impl App {
     fn ensure_cursor_visible(&mut self) {
         if self.viewport == 0 {
             self.scroll = 0;
-            return;
-        }
+        } else if let Some(row) = self.cursor_row() {
+            if row < self.scroll {
+                self.scroll = row;
+            } else if row >= self.scroll + self.viewport {
+                self.scroll = row + 1 - self.viewport;
+            }
 
-        let Some(row) = self.cursor_row() else {
+            let max_scroll = self.rows().len().saturating_sub(self.viewport);
+            self.scroll = self.scroll.min(max_scroll);
+        } else {
             self.scroll = 0;
-            return;
-        };
-
-        if row < self.scroll {
-            self.scroll = row;
-        } else if row >= self.scroll + self.viewport {
-            self.scroll = row + 1 - self.viewport;
         }
 
-        let max_scroll = self.rows().len().saturating_sub(self.viewport);
-        self.scroll = self.scroll.min(max_scroll);
+        self.load_visible_note_meta();
+    }
+
+    /// Load metadata for the note rows currently visible in the viewport.
+    fn load_visible_note_meta(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .rows()
+            .into_iter()
+            .skip(self.scroll)
+            .take(self.viewport)
+            .filter_map(|row| match row {
+                ListRow::Entry(index) => self.entries.get(index),
+                _ => None,
+            })
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.path.clone())
+            .collect();
+
+        for path in paths {
+            self.note_meta.get(&path);
+        }
+    }
+
+    /// Drop cached metadata for paths no longer in the current listing.
+    fn prune_note_meta(&mut self) {
+        let entries = &self.entries;
+        self.note_meta
+            .retain(|path| entries.iter().any(|entry| entry.path == path));
     }
 }
 
@@ -305,6 +338,8 @@ mod tests {
             path: PathBuf::from(name),
             is_dir,
             modified: None,
+            preview: None,
+            children: None,
         }
     }
 
@@ -346,7 +381,7 @@ mod tests {
             entry("first.md", false),
             entry("second.md", false),
         ]);
-        app.resize(80, 6);
+        app.resize(80, 8);
 
         app.bottom();
 

@@ -156,20 +156,22 @@ impl App {
     /// the browser and appear in the message row.
     fn open_reader(&mut self, path: &Path) {
         let open = if self.zellij_painter {
-            Reader::open_zellij(
+            Reader::open_zellij_with_theme(
                 path,
                 reading_width(self.terminal_width),
                 reading_height(self.terminal_height),
                 self.zellij_cell,
                 self.images.clone(),
+                &self.theme,
             )
         } else {
-            Reader::open(
+            Reader::open_with_theme(
                 path,
                 reading_width(self.terminal_width),
                 reading_height(self.terminal_height),
                 self.image_picker.clone(),
                 self.images.clone(),
+                &self.theme,
             )
         };
         match open {
@@ -259,6 +261,7 @@ impl App {
         self.entries = entries;
         self.notes_dir = path;
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        self.prune_note_meta();
         self.scroll = 0;
         self.status = None;
         self.error = None;

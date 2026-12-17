@@ -134,6 +134,8 @@ mod tests {
             path: PathBuf::from(name),
             is_dir: false,
             modified: None,
+            preview: None,
+            children: None,
         }
     }
 

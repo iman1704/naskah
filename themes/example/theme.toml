@@ -1,0 +1,82 @@
+# Naskah theme template.
+#
+# To use a theme, copy this file to:
+#   themes/<name>/theme.toml
+# beside naskah.toml, then set:
+#   theme = "<name>"
+# in naskah.toml.
+#
+# Naskah rewrites this example file on startup so it always matches the
+# installed version. Copy it before making changes.
+#
+# Every token is optional: omit or comment it out to use its built-in default.
+# Colors must be lowercase or uppercase "#rrggbb" values.
+
+[colors]
+accent = "#5ac8ff"            # brand, cursor rail, interactive accents
+folder = "#3da9ff"            # folder titles
+date = "#3a4a6d"              # relative dates and muted metadata
+section = "#3a4a6d"           # section labels such as FOLDERS / NOTES
+summary = "#3a4a6d"           # dimmed header summary
+breadcrumb = "#a8b6d4"        # bright final breadcrumb segment
+breadcrumb_dim = "#3a4a6d"    # parent breadcrumb segments
+status = "#5cffc6"            # operation status
+error = "#ff5c6c"             # error text
+empty = "#8a9abf"             # empty-state text
+empty_key = "#5cffc6"         # empty-state key hints
+help_text = "#8a9abf"         # help descriptions
+help_key = "#5ac8ff"          # help key hints and overlay title
+help_border = "#3a4a6d"       # help overlay border
+cursor_bg = "#1e2742"         # cursor row background
+cursor_fg = "#d6e2ff"         # cursor row foreground
+multi_bg = "#0a0f1e"          # selected-row background
+selected_folder = "#5ac8ff"   # folder titles on cursor/selected rows
+marker = "#5cffc6"            # selection and clipboard gutter markers
+warning = "#ffcc66"           # visual-mode and confirmation hints
+placeholder = "#3a4a6d"       # prompt placeholder
+
+# Optional whole-frame colors. Leave unset to keep the terminal's defaults.
+# background = "#0a0f1e"
+# foreground = "#d6e2ff"
+
+# Optional markdown body colors. Uncomment the table header and any tokens
+# you want to override. Omitted tokens keep the built-in reader defaults.
+# [reader]
+# html_block = "#rrggbb"        # HTML blocks
+# inline_html = "#rrggbb"       # inline HTML
+# code = "#rrggbb"              # inline code and unhighlighted code blocks
+# link = "#rrggbb"              # links
+# image_link = "#rrggbb"        # image links
+# rule = "#rrggbb"              # horizontal rules
+# quote_border = "#rrggbb"      # block-quote borders
+# h1 = "#rrggbb"                # H1 text
+# h1_background = "#rrggbb"     # H1 background band
+# h2 = "#rrggbb"                # H2 text
+# h3 = "#rrggbb"                # H3 text
+# h4 = "#rrggbb"                # H4 text
+# h5 = "#rrggbb"                # H5 text
+# h6 = "#rrggbb"                # H6 text
+# footnote = "#rrggbb"          # footnote references and definitions
+# math = "#rrggbb"              # math expressions
+# mermaid = "#rrggbb"           # Mermaid text fallback
+# alert_note = "#rrggbb"        # [!NOTE] alerts
+# alert_tip = "#rrggbb"         # [!TIP] alerts
+# alert_important = "#rrggbb"   # [!IMPORTANT] alerts
+# alert_warning = "#rrggbb"     # [!WARNING] alerts
+# alert_caution = "#rrggbb"     # [!CAUTION] alerts
+
+# Optional code-block syntax colors. Uncomment the table header and any tokens
+# you want to override. The shown values are the built-in syntax defaults.
+# [syntax]
+# text = "#839496"              # unmatched code text
+# comment = "#586e75"           # comments and documentation
+# keyword = "#859900"           # keywords and storage classes
+# string = "#2aa198"            # string literals
+# number = "#6c71c4"            # numeric literals
+# function = "#b58900"          # function and method names
+# type = "#268bd2"              # type and class names
+# variable = "#268bd2"          # variables and parameters
+# constant = "#cb4b16"          # constants and escapes
+# operator = "#657b83"          # operators
+# tag = "#268bd2"               # markup tag names
+# attribute = "#b58900"         # markup attribute names

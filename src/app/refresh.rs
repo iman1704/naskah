@@ -26,8 +26,11 @@ impl App {
         if same_listing(&self.entries, &entries) {
             for (current, fresh) in self.entries.iter_mut().zip(entries) {
                 current.modified = fresh.modified;
+                current.preview = fresh.preview;
+                current.children = fresh.children;
             }
             self.watcher_error = None;
+            self.load_visible_note_meta();
             return;
         }
         let cursor_path = self
@@ -35,6 +38,7 @@ impl App {
             .get(self.cursor)
             .map(|entry| entry.path.clone());
         self.entries = entries;
+        self.prune_note_meta();
         self.cursor = cursor_path
             .and_then(|path| self.entries.iter().position(|entry| entry.path == path))
             .unwrap_or(self.cursor)
@@ -97,6 +101,8 @@ mod tests {
             path: PathBuf::from(format!("/notes/{name}")),
             is_dir,
             modified: None,
+            preview: None,
+            children: None,
         }
     }
 

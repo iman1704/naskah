@@ -1,7 +1,7 @@
 //! New note/folder/rename prompts, trash confirmation, and the paste and
 //! trash flows they trigger.
 //!
-//! Prompts live in the status row; validation errors appear under the header
+//! Prompts live in the footer context row; validation errors appear under the header
 //! and keep the prompt open. Filesystem work runs synchronously and refreshes
 //! through `Effect::LoadDirectory`, which clears the selection but leaves the
 //! clipboard to the path fixups below.
@@ -15,7 +15,7 @@ use super::{App, Clipboard, Effect};
 use crate::browser::Entry;
 use crate::files;
 
-/// Which input the status row is showing.
+/// Which input the footer context row is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
     NewNote,
@@ -101,7 +101,7 @@ impl Prompt {
 }
 
 impl Confirm {
-    /// The `Trash "name"? (y/N)` question for the status row.
+    /// The `Trash "name"? (y/N)` question for the footer context row.
     pub fn question(&self) -> String {
         if self.entries.len() == 1 {
             let entry = &self.entries[0];
@@ -136,7 +136,7 @@ fn display_name(name: &str, is_dir: bool) -> String {
 }
 
 impl App {
-    /// Open the new-note prompt in the status row.
+    /// Open the new-note prompt in the footer context row.
     pub fn open_new_note(&mut self) {
         self.prompt = Some(Prompt::new(
             PromptKind::NewNote,
@@ -147,7 +147,7 @@ impl App {
         self.error = None;
     }
 
-    /// Open the new-folder prompt in the status row.
+    /// Open the new-folder prompt in the footer context row.
     pub fn open_new_folder(&mut self) {
         self.prompt = Some(Prompt::new(
             PromptKind::NewFolder,

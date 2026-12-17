@@ -43,6 +43,7 @@ fn run() -> Result<(), Error> {
     let config = config::Config::load()?;
     let entries = browser::list(&config.notes_dir)?;
     let mut app = App::new(config.notes_dir, entries);
+    app.theme = config.theme;
     app.images.set_fetch_remote(config.fetch_remote_images);
     let editor_command = config.editor;
 

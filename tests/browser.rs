@@ -67,3 +67,241 @@ fn follows_symlinked_directories_and_skips_dangling_links() {
     );
     assert!(!entries.iter().any(|entry| entry.name == "broken.md"));
 }
+
+fn write_note_at(path: &std::path::Path, modified: std::time::SystemTime) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, "note").expect("write note");
+    let file = fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open note");
+    file.set_times(fs::FileTimes::new().set_modified(modified))
+        .expect("set mtime");
+}
+
+fn preview_title(entry: &browser::Entry) -> Option<&str> {
+    entry.preview.as_ref().map(|preview| preview.title.as_str())
+}
+
+#[test]
+fn folder_preview_is_the_newest_markdown_note_at_any_depth() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/old.md"), base + Duration::from_secs(10));
+    write_note_at(
+        &dir.join("docs/nested/new.md"),
+        base + Duration::from_secs(30),
+    );
+    write_note_at(
+        &dir.join("docs/ignored.txt"),
+        base + Duration::from_secs(100),
+    );
+    fs::create_dir(dir.join("empty")).expect("create empty folder");
+    fs::write(dir.join("top.md"), "note").expect("write top note");
+
+    let entries = browser::list(dir).expect("list directory");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    let preview = docs.preview.as_ref().expect("docs preview");
+    assert_eq!(preview.title, "new");
+    assert_eq!(preview.modified, base + Duration::from_secs(30));
+    assert!(
+        entries
+            .iter()
+            .find(|entry| entry.name == "empty")
+            .expect("empty")
+            .preview
+            .is_none()
+    );
+    assert!(
+        entries
+            .iter()
+            .find(|entry| entry.name == "top.md")
+            .expect("top note")
+            .preview
+            .is_none()
+    );
+
+    write_note_at(&dir.join("docs/old.md"), base + Duration::from_secs(50));
+    let entries = browser::list(dir).expect("list directory again");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(preview_title(docs), Some("old"));
+}
+
+#[test]
+fn folder_preview_skips_hidden_names() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/kept.md"), base + Duration::from_secs(10));
+    write_note_at(
+        &dir.join("docs/nested/found.md"),
+        base + Duration::from_secs(20),
+    );
+    write_note_at(&dir.join("docs/.hidden.md"), base + Duration::from_secs(90));
+    write_note_at(
+        &dir.join("docs/.hidden/inner.md"),
+        base + Duration::from_secs(90),
+    );
+    write_note_at(
+        &dir.join("docs/nested/.secret.md"),
+        base + Duration::from_secs(90),
+    );
+
+    let entries = browser::list(dir).expect("list directory");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(preview_title(docs), Some("found"));
+    assert_eq!(
+        docs.preview.as_ref().expect("preview").modified,
+        base + Duration::from_secs(20)
+    );
+}
+
+#[test]
+fn folder_preview_breaks_mtime_ties_by_path() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/b.md"), modified);
+    write_note_at(&dir.join("docs/a.md"), modified);
+    write_note_at(&dir.join("docs/nested/c.md"), modified);
+
+    let entries = browser::list(dir).expect("list directory");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(preview_title(docs), Some("a"));
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_preview_skips_unreadable_subtrees() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/good.md"), base + Duration::from_secs(10));
+    write_note_at(
+        &dir.join("docs/locked/new.md"),
+        base + Duration::from_secs(90),
+    );
+    let locked = dir.join("docs/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock subtree");
+    if fs::read_dir(&locked).is_ok() {
+        // Privileged users can still read the subtree; the restriction does
+        // not hold, so there is nothing to assert here.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+        return;
+    }
+
+    let entries = browser::list(dir).expect("list directory");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock subtree");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(preview_title(docs), Some("good"));
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_preview_survives_symlinked_directory_loops() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/sub/note.md"), base);
+    symlink(dir.join("docs"), dir.join("docs/sub/loop")).expect("link directory loop");
+    symlink(dir.join("docs"), dir.join("linked")).expect("link directory");
+
+    let entries = browser::list(dir).expect("list directory");
+    let docs = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(preview_title(docs), Some("note"));
+    let linked = entries
+        .iter()
+        .find(|entry| entry.name == "linked")
+        .expect("linked");
+    assert_eq!(preview_title(linked), Some("note"));
+}
+
+#[test]
+fn folder_children_are_direct_and_visible_only() {
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let docs = dir.join("docs");
+    fs::create_dir_all(docs.join("sub")).expect("create subfolder");
+    fs::create_dir_all(docs.join("empty")).expect("create empty folder");
+    fs::create_dir_all(docs.join(".hidden")).expect("create hidden folder");
+    fs::write(docs.join("a.md"), "note").expect("write a");
+    fs::write(docs.join("b.MD"), "note").expect("write b");
+    fs::write(docs.join("ignored.txt"), "text").expect("write text");
+    fs::write(docs.join(".hidden.md"), "note").expect("write hidden note");
+    fs::write(docs.join("sub/nested.md"), "note").expect("write nested note");
+
+    let entries = browser::list(dir).expect("list directory");
+    let docs_entry = entries
+        .iter()
+        .find(|entry| entry.name == "docs")
+        .expect("docs");
+    assert_eq!(
+        docs_entry.children,
+        Some(browser::ChildCounts {
+            folders: 2,
+            notes: 2
+        })
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.is_dir || entry.children.is_none())
+    );
+
+    let children = browser::list(&docs).expect("list docs");
+    assert_eq!(
+        children
+            .iter()
+            .find(|entry| entry.name == "sub")
+            .expect("sub")
+            .children,
+        Some(browser::ChildCounts {
+            folders: 0,
+            notes: 1
+        })
+    );
+    assert_eq!(
+        children
+            .iter()
+            .find(|entry| entry.name == "empty")
+            .expect("empty")
+            .children,
+        Some(browser::ChildCounts {
+            folders: 0,
+            notes: 0
+        })
+    );
+}

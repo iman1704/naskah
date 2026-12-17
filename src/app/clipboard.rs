@@ -97,6 +97,8 @@ mod tests {
             path: PathBuf::from(name),
             is_dir,
             modified: None,
+            preview: None,
+            children: None,
         }
     }
 

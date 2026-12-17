@@ -8,13 +8,14 @@ Reads a note and renders its markdown into Ratatui text for the embedded reader,
 
 ## What it handles
 
-- Reads a note from disk as UTF-8 and renders it with mdcat's default theme, syntax highlighting, and markdown extensions.
+- Reads a note from disk as UTF-8 and renders it with mdcat's markdown extensions, using the active reader theme's markdown and syntax colors. With the default `Theme`, the markdown colors equal mdcat's `Theme::dark()` and code blocks keep mdcat's built-in syntax highlighter.
 - Wraps rendered markdown to a caller-supplied column width and resolves relative links against the note's directory.
 - Stores the rendered `Text` plus the note source, column width, viewport height, and scroll offset.
 - Scrolling by lines and pages, jumping to the top or bottom, and clamping at both ends.
 - A scroll percentage for the reader header. Notes that fit in the viewport read as `100%`.
 - Reflowing on width changes and keeping the reading position on viewport changes. In Zellij painter mode the first visible text line is used as an anchor; a width change or a missing anchor falls back to the scroll ratio.
 - Re-reading the note from disk and re-rendering it at the current width (`reload`), restoring the text-line anchor in painter mode so saves preserve the reading position; other modes keep the scroll ratio.
+- Keeping the same reader theme through reflow, reloads, and image refreshes: the `ReaderRenderTheme` built from `Theme` at open time supplies both the mdcat `Theme` and the optional syntect syntax theme on every re-render and image-aware draw.
 - Block images as terminal graphics when opened with a Kitty image picker (`open` takes `Option<ImagePicker>`): image targets are resolved against the note's base URL and prefetched on the `ImageStore` worker, then decoded by mdcat into overlays drawn by `MdcatWidgetState`. Targets within the viewport and one page beyond are queued before the rest of the note, so offscreen images do not compete with visible ones. SVG images are rasterized to PNG by the store, so they render the same as raster images. Missing or unloadable images fall back to their alt text.
 - Cache-first drawing: the renderer reads images through `ImageStore`, which only returns cached bytes or `WouldBlock`, so a draw never reads a file or the network. Uncached images keep their alt text on the first frame.
 - `refresh_images`: after background loads finish, Kitty's render cache is cleared so the next draw rebuilds the overlays; in Zellij painter mode the note is rendered again and the painter reflowed, which reuses already transmitted variants and restores the first visible text line.
@@ -33,7 +34,7 @@ Links render as visible references (for example `text[1]` plus a reference list)
 - Terminal graphics detection. The binary probes once at startup with `detect_image_picker` and shares the picker through `App`; a probe that saw the Kitty capability but fell back is upgraded back to Kitty. Inside Zellij (`ZELLIJ`/`ZELLIJ_SESSION_NAME` set) no widget picker is kept: Zellij's Kitty support does not resolve the unicode placeholders `ratatui-image` displays through, so the reader opens in painter mode instead (see `docs/zellij_images.md`). Only the Kitty protocol is kept otherwise.
 - Reader editing (the `e` key emits an editor effect from `src/app`), image protocols other than Kitty, or clickable links.
 - Background image loading, caching, or the decision to redraw. Those live in `src/images` and the event loop.
-- Themes or syntax-theme configuration; the mdcat defaults are used for now.
+- Choosing or loading theme tokens. That belongs to `src/ui/theme.rs` and `src/config.rs`; the reader consumes the prebuilt `ReaderRenderTheme`.
 
 ## Dependencies
 
@@ -41,6 +42,7 @@ Links render as visible references (for example `text[1]` plus a reference list)
 - `pulldown-cmark` — locating image tokens so each alt text can be given a unique invisible prefix.
 - `crate::images` — process-wide image cache, background prefetch, and the cache-first resource handler.
 - `crate::zellij_images` — placeholder-free image painting for the Zellij reader mode.
+- `crate::ui::theme` — the UI `Theme` and the prebuilt `ReaderRenderTheme` (`mdcat` theme plus optional `syntect` theme).
 - `ratatui` — `Text` output, the stateful image widget, and drawing in `Reader::draw`.
 - `url` — the note's base URL for resolving and prefetching image targets.
 - `thiserror` — typed read and render errors.
@@ -56,6 +58,8 @@ pub struct Reader { /* path, source, rendered text, width, viewport, scroll, lin
 impl Reader {
     pub fn open(path: &Path, width: u16, viewport: usize, picker: Option<ImagePicker>, images: ImageStore) -> Result<Self, ReaderError>;
     pub fn open_zellij(path: &Path, width: u16, viewport: usize, cell: (u16, u16), images: ImageStore) -> Result<Self, ReaderError>;
+    pub fn open_with_theme(path: &Path, width: u16, viewport: usize, picker: Option<ImagePicker>, images: ImageStore, theme: &Theme) -> Result<Self, ReaderError>;
+    pub fn open_zellij_with_theme(path: &Path, width: u16, viewport: usize, cell: (u16, u16), images: ImageStore, theme: &Theme) -> Result<Self, ReaderError>;
     pub fn path(&self) -> &Path;
     pub fn content(&self) -> &Text<'static>;
     pub fn has_images(&self) -> bool;
@@ -82,8 +86,8 @@ pub enum ReaderError {
 ```
 
 - `MAX_WIDTH` caps the centered reading column; `CHROME_ROWS` is the header plus help row count used by the app.
-- `open` reads and renders in one step, so a note either opens fully or reports an error before the reader screen is shown. The optional picker enables image overlays; `None` keeps the text fallback. When a picker is set, the note's images are prefetched on `images` after rendering, ordered by their rendered position. The image-adjusted line count is not measured here; the first draw builds the live widget cache and records it.
-- `open_zellij` reads and renders the same way and always prefetches in viewport order, then swaps cached raster image markers for blank spacers and attaches the painter from `src/zellij_images.rs`, which emits the images around each frame. Images that are still loading, unresolvable images, SVG, and math keep the text treatment.
+- `open` reads and renders in one step using `Theme::default()`, so a note either opens fully or reports an error before the reader screen is shown. The optional picker enables image overlays; `None` keeps the text fallback. When a picker is set, the note's images are prefetched on `images` after rendering, ordered by their rendered position. The image-adjusted line count is not measured here; the first draw builds the live widget cache and records it. `open_with_theme` is the same with the active `Theme`'s markdown and syntax colors.
+- `open_zellij` / `open_zellij_with_theme` read and render the same way and always prefetch in viewport order, then swap cached raster image markers for blank spacers and attach the painter from `src/zellij_images.rs`, which emits the images around each frame. Images that are still loading, unresolvable images, SVG, and math keep the text treatment.
 - `content` is re-rendered by `resize` when the column width changes. The next draw refreshes the image-adjusted line count, so `max_scroll` counts overlay rows after the first frame. In painter mode `resize` reflows the spacers without refetching images.
 - `reload` re-reads the file, prefetches any new image targets, and re-renders at the current width, then restores the text anchor; the next draw refreshes the image-adjusted line count. In painter mode `reload` rebuilds the painter from the cache.
 - `refresh_images` is called by the event loop after image completions arrive. It clears the Kitty widget cache so the next draw sees the new images; in painter mode it renders the note again and reflows the painter, keeping the first visible text line. It never prefetches, so a failed image cannot loop into another completion.

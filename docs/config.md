@@ -4,25 +4,27 @@ Source: `src/config.rs`
 
 ## Purpose
 
-Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, and whether remote images may be fetched.
+Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, whether remote images may be fetched, and the color theme.
 
 ## What it handles
 
 - Uses `$XDG_CONFIG_HOME/naskah/naskah.toml` when `XDG_CONFIG_HOME` is set to an absolute path, otherwise `$HOME/.config/naskah/naskah.toml`. Relative XDG values are ignored.
 - Creates the config file and any missing parent directories with commented defaults on first run.
+- Writes the bundled example theme to `themes/example/theme.toml` beside the config file on every config load, creating any missing directories. The file is overwritten if it already exists, so an install or upgrade always gets the template that matches the installed version. It is reference material only: copy it to `themes/<name>/theme.toml` before editing, then select that name with `theme = "<name>"`.
 - Parses TOML with serde. Missing keys use defaults, and unknown keys (including the legacy `pager`) are ignored.
 - Never rewrites an existing config file.
 - Resolves `notes_dir`: empty means the current working directory, a leading `~` or `~/` expands to `$HOME`, and relative paths are joined to the current working directory so the result is absolute.
 - Resolves `editor`: the trimmed config value wins, then a non-empty `$EDITOR`, otherwise `None`.
 - Reads `fetch_remote_images` (default `true`). When false, the app disables `http`/`https` image fetching; local images still render.
-- Returns typed `ConfigError` values for unreadable, unwritable, or invalid config files and for missing HOME when `~` expansion is needed.
+- Reads `theme` (default empty). An omitted, empty, or `"default"` value selects the built-in `Theme` without reading a file. Any other value resolves to `themes/<name>/theme.toml` beside the config file and is loaded with `Theme::load`; names containing a path separator or `.`/`..` are rejected. The file's `[colors]` table holds UI colors, `[reader]` holds markdown body colors, and the optional `[syntax]` table holds code-block syntax colors. Theme file, TOML, and color errors surface as `ConfigError::Theme(ThemeError)`, whose message names the file.
+- Returns typed `ConfigError` values for unreadable, unwritable, or invalid config files, for theme-loading failures, and for missing HOME when `~` expansion is needed.
 
 ## What it does not handle
 
 - No CLI overrides for config values.
 - No check that `notes_dir` exists or is a directory. Listing returns its own error.
 - No parsing or splitting of the editor command. That belongs to `src/editor.rs`.
-- No hot reload of the config file while the app runs.
+- No hot reload of the config file or theme while the app runs.
 
 ## Dependencies
 
@@ -31,6 +33,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 - `std::path` — build and resolve paths.
 - `serde` — deserialize the TOML values.
 - `toml` — parse the config file.
+- `crate::ui::theme` — the `Theme` value and `ThemeError` raised while loading the theme file.
 - `thiserror` — typed errors.
 
 ## Public API
@@ -40,6 +43,7 @@ pub struct Config {
     pub notes_dir: PathBuf,
     pub editor: Option<String>,
     pub fetch_remote_images: bool,
+    pub theme: Theme,
 }
 
 impl Config {
@@ -58,19 +62,26 @@ pub enum ConfigError {
     Read { path: PathBuf, source: std::io::Error },
     CreateDir { path: PathBuf, source: std::io::Error },
     Write { path: PathBuf, source: std::io::Error },
+    CreateExampleThemeDir { path: PathBuf, source: std::io::Error },
+    WriteExampleTheme { path: PathBuf, source: std::io::Error },
     Parse { path: PathBuf, source: toml::de::Error },
     NoHome,
+    Theme(ThemeError),
 }
 ```
 
 - `Config.notes_dir` is always absolute.
 - `Config.editor` is `None` when neither the config file nor `$EDITOR` sets an editor.
 - `Config.fetch_remote_images` defaults to `true` when the key is absent.
+- `Config.theme` is resolved at load time: `Theme::default()` unless `theme` names a valid theme file. An invalid name is `ThemeError::InvalidName`; a missing file, invalid TOML, or invalid color is reported with the theme file path.
 - `load()` reads the process environment. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
+- `load_from()` also installs or refreshes `themes/example/theme.toml` relative to the config file. Failure to create that directory or write the template returns `CreateExampleThemeDir` or `WriteExampleTheme`.
 
 ## Example
 
 ```rust
 let config = Config::load()?;
 let entries = browser::list(&config.notes_dir)?;
+let mut app = App::new(config.notes_dir, entries);
+app.theme = config.theme;
 ```
