@@ -42,10 +42,19 @@ fn run() -> Result<(), Error> {
 
     let config = config::Config::load()?;
     let entries = browser::list(&config.notes_dir)?;
+    let wikilinks = config.wikilinks;
     let mut app = App::new(config.notes_dir, entries);
+    app.set_wikilinks(wikilinks);
     app.theme = config.theme;
     app.images.set_fetch_remote(config.fetch_remote_images);
     let editor_command = config.editor;
+    let link_opener = config.link_opener.unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "open".to_owned()
+        } else {
+            "xdg-open".to_owned()
+        }
+    });
 
     // SVG text needs the system font database, which is slow to scan on the
     // first image. Warm it while the browser is already usable.
@@ -53,7 +62,7 @@ fn run() -> Result<(), Error> {
         .name("naskah-svg-fonts".to_owned())
         .spawn(svg::warm_fonts);
 
-    let mut watcher = match FolderWatcher::spawn(&app.notes_dir) {
+    let mut watcher = match FolderWatcher::spawn(&app.root) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
             app.refresh_failed(error.to_string());
@@ -83,6 +92,7 @@ fn run() -> Result<(), Error> {
         &mut app,
         &mut watcher,
         editor_command.as_deref(),
+        &link_opener,
     );
     ratatui::try_restore()?;
     result
@@ -133,11 +143,12 @@ fn run_terminal(
     app: &mut App,
     watcher: &mut Option<FolderWatcher>,
     editor_command: Option<&str>,
+    link_opener: &str,
 ) -> Result<(), Error> {
     terminal.hide_cursor()?;
     let size = terminal.size()?;
     app.resize(size.width, size.height);
-    let mut watch_attempted = app.notes_dir.clone();
+    let mut watch_attempted = app.root.clone();
     // Redraw only after something changed. Re-sending Kitty image placements
     // on every poll wakes the terminal compositor for no visible change, which
     // feels laggy on image-heavy notes.
@@ -169,6 +180,7 @@ fn run_terminal(
             let msg = match message {
                 WatchMessage::Changed { dir } => Msg::WatcherEvent { dir },
                 WatchMessage::NoteChanged { path } => Msg::NoteChanged { path },
+                WatchMessage::VaultChanged { paths, rescan } => Msg::VaultChanged { paths, rescan },
                 WatchMessage::Failed { error } => Msg::RefreshFailed { error },
             };
             effects.extend(app.update(msg));
@@ -176,7 +188,7 @@ fn run_terminal(
         if has_reports || !effects.is_empty() {
             needs_redraw = true;
         }
-        apply_effects(app, effects, editor_command, terminal)?;
+        apply_effects(app, effects, editor_command, link_opener, terminal)?;
 
         let timeout = if app.images.has_pending() {
             IMAGE_POLL_TIMEOUT
@@ -188,7 +200,7 @@ fn run_terminal(
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let effects = app.update(Msg::Key(key));
                     needs_redraw = true;
-                    apply_effects(app, effects, editor_command, terminal)?;
+                    apply_effects(app, effects, editor_command, link_opener, terminal)?;
                 }
                 Event::Resize(width, height) => {
                     app.update(Msg::Resize { width, height });
@@ -251,6 +263,7 @@ fn apply_effects(
     app: &mut App,
     effects: Vec<Effect>,
     editor_command: Option<&str>,
+    link_opener: &str,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<(), Error> {
     for effect in effects {
@@ -278,9 +291,32 @@ fn apply_effects(
             Effect::OpenEditor { path } => {
                 open_editor(app, editor_command, terminal, &path)?;
             }
+            Effect::OpenExternal { url } => {
+                open_external_link(app, link_opener, &url);
+            }
         }
     }
     Ok(())
+}
+
+fn open_external_link(app: &mut App, command: &str, url: &str) {
+    let Some((program, arguments)) = editor::split(command) else {
+        app.error = Some("no link opener configured".to_owned());
+        return;
+    };
+    match std::process::Command::new(&program)
+        .args(arguments)
+        .arg(url)
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            app.error = Some(format!("link opener {program:?} exited with {status}"));
+        }
+        Err(source) => {
+            app.error = Some(format!("could not start link opener {program:?}: {source}"));
+        }
+    }
 }
 
 /// Suspend the terminal, run the editor to completion, restore the terminal,
@@ -295,7 +331,6 @@ fn open_editor(
     terminal: &mut ratatui::DefaultTerminal,
     path: &Path,
 ) -> Result<(), Error> {
-    let had_reader = app.reader.is_some();
     ratatui::restore();
     let result = editor::run(editor_command, path);
     *terminal = ratatui::try_init()?;
@@ -308,16 +343,15 @@ fn open_editor(
     if let Ok(entries) = browser::list(&dir) {
         let _ = app.update(Msg::RefreshLoaded { dir, entries });
     }
-    if had_reader {
-        app.apply_note_changed(path);
-    }
+    app.apply_editor_exit(path);
     Ok(())
 }
 
-/// Point the watcher at the current directory after navigation and at the open
-/// note while reading. A missing watcher (failed spawn) is retried when the
-/// directory changes, and a failed re-watch surfaces in the message row while
-/// the old watch keeps running. Returns whether the app state changed.
+/// Point the watcher filter at the current directory after navigation (the
+/// recursive vault watch stays rooted at `app.root`), and at the open note
+/// while reading. A missing watcher (failed spawn) is retried once for the
+/// vault root, and a failed re-watch surfaces in the message row while the
+/// old watch keeps running. Returns whether the app state changed.
 fn rewatch(
     app: &mut App,
     watcher: &mut Option<FolderWatcher>,
@@ -335,9 +369,9 @@ fn rewatch(
             }
         }
         None => {
-            if *watch_attempted != app.notes_dir {
-                *watch_attempted = app.notes_dir.clone();
-                match FolderWatcher::spawn(&app.notes_dir) {
+            if *watch_attempted != app.root {
+                *watch_attempted = app.root.clone();
+                match FolderWatcher::spawn(&app.root) {
                     Ok(active) => *watcher = Some(active),
                     Err(error) => {
                         let _ = app.update(Msg::RefreshFailed {

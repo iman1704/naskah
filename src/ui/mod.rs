@@ -24,9 +24,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let frame_area = frame.area();
     frame.buffer_mut().set_style(frame_area, app.theme.base());
 
+    let link_view = app.reader_link_view();
+    let error = app.error.clone().or_else(|| app.watcher_error.clone());
     if let Some(reader) = app.reader.as_mut() {
-        let error = app.error.as_deref().or(app.watcher_error.as_deref());
-        reader::draw(frame, reader, &app.theme, error, frame.area());
+        reader::draw(
+            frame,
+            reader,
+            &app.theme,
+            error.as_deref(),
+            &link_view,
+            frame.area(),
+        );
         return;
     }
 

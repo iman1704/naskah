@@ -1,6 +1,6 @@
 # `app`
 
-Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`
+Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`, `src/app/links.rs`
 
 ## Purpose
 
@@ -10,10 +10,10 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 
 - The notes root and current directory, the current listing, cursor entry, scroll offset, viewport size, terminal size, status, error, help state, and quit flag.
 - The active UI color `Theme` (built-in by default; the binary assigns the theme loaded with the config). Renderers borrow it from `App`; the app itself never reloads or picks themes.
-- The open reader and its rendered markdown: `enter` on a note reads and renders it with the active theme's reader and syntax colors, `q`/`h`/`esc` (or left/backspace) return to the browser with the cursor and selection unchanged, and `j`/`k`, `PageDown`/`PageUp`, and `g`/`G` scroll the rendered note. `open` receives the shared Kitty image picker so block images render as terminal graphics where supported; under Zellij the reader opens in painter mode instead (see `docs/zellij_images.md`). Both modes prefetch through the app's `ImageStore` and refresh the open reader when images finish loading.
-- Reader live reload: `Msg::NoteChanged` re-reads the open note and re-renders it at the reading ratio; reports for other paths are ignored, and a note that can no longer be read closes the reader with the failure in the browser message row. Watch and editor failures stay visible in the reader help row; a shown `error` clears on the next non-quit reader key while `watcher_error` stays until the next successful refresh.
-- Reader live reload: `Msg::NoteChanged` re-reads the open note and re-renders it at the reading ratio; reports for other paths are ignored, and a note that can no longer be read closes the reader with the failure in the browser message row.
-- Reader editing: `e` in the reader emits `Effect::OpenEditor` for the open note; the event loop refreshes the listing and re-renders the reader so the app returns to the reader after the editor exits.
+- The open reader and its rendered markdown: `enter` on a note reads and renders it with the active theme's reader and syntax colors, `q`/`h`/`esc`/left return to the browser with the cursor and selection unchanged, `b`/Backspace go back through reader history and fall back to the browser when history is empty, and `j`/`k`, `PageDown`/`PageUp`, and `g`/`G` scroll the rendered note. `open` receives the shared Kitty image picker so block images render as terminal graphics where supported; under Zellij the reader opens in painter mode instead (see `docs/zellij_images.md`). Both modes prefetch through the app's `ImageStore` and refresh the open reader when images finish loading.
+- Reader live reload: `Msg::NoteChanged` refreshes that note's link-index entry, re-reads the open note and re-renders it at the reading ratio; reports for other paths are ignored, and a note that can no longer be read closes the reader with the failure in the browser message row. Watch and editor failures stay visible in the reader help row; a shown `error` clears on the next non-quit reader key while `watcher_error` stays until the next successful refresh.
+- Link index and navigation: `App` owns a `links::NoteIndex` scanned for the vault root (with the `wikilinks` setting) at startup, after note changes, and whenever `set_wikilinks`/`rebuild_index` runs. Opening a note runs `NoteIndex::rescan`, which walks the vault with the size + modification-time fast path, so unreported changes are caught without reparsing unchanged notes. `Msg::VaultChanged { paths, rescan }` applies the coalesced recursive-vault watcher batch through `apply_vault_changed`: only reported files are re-extracted, and a path-less event asks for the fast-path rescan. Resolution is on demand from the current entries, so updating one entry re-resolves every affected outlink without touching other notes. In the reader, digits start and extend a pending link number, Backspace edits it, Esc cancels, Enter follows it, and any other key cancels entry then runs normally. The help-row preview comes from `resolve(ordinal)` with unresolved/ambiguous/heading-not-found state suffixes. Resolved links open the target in the same reader after pushing the current note and scroll onto `reader_history`; same-note anchors scroll to the heading; external links emit `Effect::OpenExternal`; unresolved links ask `create note? (y/N)` and create a blank note through `create_from_unresolved`; ambiguous links open a numbered chooser; a missing heading opens the note at the top with a `heading not found` notice. `b`/Backspace return through history, or leave the reader when history is empty. Chooser and create-confirmation keys are handled before normal reader keys.
+- Reader editing: `e` in the reader emits `Effect::OpenEditor` for the open note; the event loop refreshes the listing and calls `apply_editor_exit`, which force-reindexes the edited file with `NoteIndex::reindex_file` (without waiting for the watcher) and re-renders the reader if it still shows that note.
 - Image completions: `refresh_reader_images` asks the open reader to re-render after background loads. The event loop drains a batch of completions and calls it once, then redraws; a render failure closes the reader and reports in the browser message row.
 - Read or render failures stay in the browser and appear in the message row. Ctrl-C still quits while the reader is open.
 - Multi-selection: `Space` toggles the cursor entry; `v` starts a Vim-style range at the cursor that `j`/`k` extend, and a second `v` commits the range. `Space` is ignored while a visual range is active.
@@ -32,7 +32,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - `e` opens the cursor note in the external editor via `Effect::OpenEditor` and is restricted to the cursor entry like rename. Folders and empty listings report a status instead.
 - Parent navigation stops at the configured notes root. Returning to a parent reselects the child directory it came from.
 - Directory listings loaded or failed by the event loop. Loading a new listing clears the selection and visual range but keeps the clipboard.
-- Live refresh: a `WatcherEvent` for the current directory returns `Effect::RefreshDirectory`. `RefreshLoaded` reconciles the listing: the cursor stays on its entry (clamped when it is gone), surviving selections are kept, the active visual range commits first, and the clipboard, prompts, confirmation, help, status, and error state are left alone. Identical listings only update modification times and folder previews. Reports for other directories are stale and ignored.
+- Live refresh: a `WatcherEvent` for the current directory returns `Effect::RefreshDirectory`. The watcher reports direct listing changes and any change below the current directory, including nested note saves, so folder previews update live without navigation. `RefreshLoaded` reconciles the listing: the cursor stays on its entry (clamped when it is gone), surviving selections are kept, the active visual range commits first, and the clipboard, prompts, confirmation, help, status, and error state are left alone. Identical listings only update modification times and folder previews. Reports for other directories are stale and ignored.
 - Failed refreshes keep the last listing and show the failure in `watcher_error` (rendered in the message row). The next successful refresh or navigation clears it, so navigation doubles as a retry.
 - Resize handling: recomputes the visible list height and keeps the cursor row visible. When a note is open, the reader is reflowed to the new column width and clamped to the new viewport height; a reflow failure closes the reader and shows the error in the browser.
 - Help overlay state and message dismissal.
@@ -42,7 +42,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - Reading directories. The event loop executes effects with `browser::list`.
 - Reading or rendering note bodies for the reader. That belongs to `src/reader`; note metadata reading lives behind `src/note_meta`'s cache.
 - Drawing either screen. That belongs to `src/ui`.
-- Running the external editor or watching directories. The event loop owns the `watch` watcher and suspends the terminal around `editor::run`; the app only emits effects and reconciles results.
+- Running the external editor/opener or watching directories. The event loop owns the `watch` watcher, suspends the terminal around `editor::run`, and runs the configured link opener; the app only emits effects and reconciles results.
 - Startup errors. The binary reports those to stderr.
 
 ## Dependencies
@@ -53,6 +53,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - `crate::note_meta` — the parsed note metadata cache.
 - `crate::files` — synchronous create, rename, copy, move, and trash.
 - `crate::images` — the process-wide image store shared with the reader.
+- `crate::links` — the in-memory note/link index, resolver, follow actions, and unresolved-note creation.
 - `crate::reader` — reading, rendering, and scrolling the open note.
 - `crate::ui::theme` — the `Theme` value rendered by `src/ui`.
 
@@ -78,6 +79,13 @@ pub struct App {
     pub terminal_width: u16,
     pub terminal_height: u16,
     pub reader: Option<Reader>,
+    pub index: NoteIndex,
+    pub wikilinks: bool,
+    pub reader_history: Vec<ReaderPosition>,
+    pub link_entry: Option<String>,
+    pub link_chooser: Option<LinkChooser>,
+    pub link_create: Option<PendingLinkCreate>,
+    pub link_notice: Option<String>,
     pub images: ImageStore,
     pub image_picker: Option<ImagePicker>,
     pub zellij_painter: bool,
@@ -130,6 +138,9 @@ impl App {
     pub fn rows(&self) -> Vec<ListRow>;
     pub fn resize(&mut self, width: u16, height: u16);
     pub fn refresh_reader_images(&mut self);
+    pub fn set_wikilinks(&mut self, wikilinks: bool);
+    pub fn rebuild_index(&mut self);
+    pub fn reader_link_view(&self) -> ReaderLinkView;
     pub fn note_count(&self) -> usize;
     pub fn position(&self) -> (usize, usize);
     pub fn update(&mut self, msg: Msg) -> Vec<Effect>;
@@ -152,6 +163,8 @@ impl App {
     pub fn do_paste(&mut self) -> Vec<Effect>;
     pub fn apply_refresh(&mut self, dir: &Path, entries: Vec<Entry>);
     pub fn apply_note_changed(&mut self, path: &Path);
+    pub fn apply_vault_changed(&mut self, paths: &[PathBuf], rescan: bool);
+    pub fn apply_editor_exit(&mut self, path: &Path);
     pub fn refresh_failed(&mut self, error: String);
 }
 
@@ -162,6 +175,7 @@ pub enum Msg {
     DirectoryLoadFailed { error: BrowserError },
     WatcherEvent { dir: PathBuf },
     NoteChanged { path: PathBuf },
+    VaultChanged { paths: Vec<PathBuf>, rescan: bool },
     RefreshLoaded { dir: PathBuf, entries: Vec<Entry> },
     RefreshFailed { error: String },
 }
@@ -170,16 +184,24 @@ pub enum Effect {
     LoadDirectory { path: PathBuf, reselect: Option<PathBuf> },
     RefreshDirectory { dir: PathBuf },
     OpenEditor { path: PathBuf },
+    OpenExternal { url: String },
 }
+
+pub struct ReaderPosition { pub path: PathBuf, pub scroll: usize }
+pub struct LinkChooser { pub ordinal: usize, pub candidates: Vec<PathBuf> }
+pub struct PendingLinkCreate { pub ordinal: usize, pub target: String }
+pub struct ReaderLinkView { pub help: Option<String>, pub chooser: Option<LinkChooserView> }
+pub struct LinkChooserView { pub title: String, pub choices: Vec<String> }
 ```
 
 - `cursor` indexes `entries`; `scroll` is the first rendered list row; `viewport` is the number of list rows available.
 - `CHROME_ROWS` is the header, message, footer rule, footer context, and help row count used by browser resize handling. `reading_width` and `reading_height` derive the centered reader column and content height.
+- `reader_history` is the current reader navigation stack; `link_entry` holds digits while a number is pending, and `link_chooser`/`link_create` hold the two modal link flows. `link_notice` is the transient help-row message for invalid numbers and missing headings. `reader_link_view` builds the owned help text and chooser rows for the UI.
 - `reader` is `None` on the browser screen and holds the rendered note plus scroll state on the reader screen. `image_picker` is detected once at startup by the binary and shared by every opened note; `None` keeps the text fallback.
 - `images` is the process-wide image store (`ImageStore::shared()`), cloned into every opened reader. The event loop drains its completions, calls `refresh_reader_images` once per batch, and redraws.
 - File operations run synchronously inside `update`. `Effect::LoadDirectory` asks the event loop to call `browser::list` and feed the result back as a `Msg`, which clears the selection but keeps the clipboard.
 - `Effect::RefreshDirectory` reconciles instead of resetting: `apply_refresh` preserves the cursor and surviving selections, so external changes never steal the user's place. Reader state is independent and survives listing refreshes.
-- `Msg::NoteChanged` calls `apply_note_changed`, which reloads the reader through `Reader::reload` and keeps the scroll ratio. `Effect::OpenEditor` from the reader returns to the reader: the event loop refreshes the listing and then reloads the open note.
+- `Msg::NoteChanged` calls `apply_note_changed`, which refreshes that note's index entry, reloads the reader through `Reader::reload`, and keeps the scroll ratio. `Msg::VaultChanged` applies coalesced watcher paths to the index through `apply_vault_changed`. `Effect::OpenEditor` refreshes the listing, force-reindexes the edited file, and then reloads the open note if it is still the reader target.
 
 ## Example
 

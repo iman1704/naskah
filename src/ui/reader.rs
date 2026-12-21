@@ -3,9 +3,10 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::ReaderLinkView;
 use crate::reader::{self, Reader};
 use crate::ui::text;
 use crate::ui::theme::Theme;
@@ -36,6 +37,7 @@ pub fn draw(
     reader: &mut Reader,
     theme: &Theme,
     error: Option<&str>,
+    link_view: &ReaderLinkView,
     area: Rect,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -65,6 +67,7 @@ pub fn draw(
     draw_help(
         frame,
         error,
+        link_view,
         theme,
         Rect {
             x: column.x,
@@ -72,6 +75,9 @@ pub fn draw(
             ..help
         },
     );
+    if let Some(chooser) = &link_view.chooser {
+        draw_chooser(frame, chooser, theme, area);
+    }
 }
 
 fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
@@ -140,8 +146,20 @@ fn draw_content(frame: &mut Frame, reader: &mut Reader, area: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame, error: Option<&str>, theme: &Theme, area: Rect) {
+fn draw_help(
+    frame: &mut Frame,
+    error: Option<&str>,
+    link_view: &ReaderLinkView,
+    theme: &Theme,
+    area: Rect,
+) {
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    if let Some(help) = &link_view.help {
+        let help = text::truncate_right(help, area.width as usize);
+        frame.render_widget(Paragraph::new(Span::styled(help, theme.help_text())), area);
         return;
     }
 
@@ -162,6 +180,54 @@ fn draw_help(frame: &mut Frame, error: Option<&str>, theme: &Theme, area: Rect) 
         Span::styled(" edit", theme.help_text()),
         Span::styled("  q/h/esc", theme.help_key()),
         Span::styled(" back", theme.help_text()),
+        Span::styled("  1-9", theme.help_key()),
+        Span::styled(" link", theme.help_text()),
     ]);
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_chooser(
+    frame: &mut Frame,
+    chooser: &crate::app::LinkChooserView,
+    theme: &Theme,
+    area: Rect,
+) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+    let width = area.width.saturating_sub(4).min(72);
+    let height = u16::try_from(chooser.choices.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(3)
+        .min(area.height.saturating_sub(2))
+        .max(4);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.help_border())
+        .title(Line::from(Span::styled(
+            format!(" {} ", chooser.title),
+            theme.help_title(),
+        )));
+    let lines: Vec<Line<'static>> = chooser
+        .choices
+        .iter()
+        .take(height.saturating_sub(2) as usize)
+        .map(|choice| {
+            Span::styled(
+                text::truncate_right(choice, width.saturating_sub(2) as usize),
+                theme.help_text(),
+            )
+        })
+        .map(Line::from)
+        .collect();
+
+    frame.render_widget(Clear, popup);
+    frame.buffer_mut().set_style(popup, theme.base());
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }

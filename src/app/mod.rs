@@ -1,6 +1,7 @@
 //! Application state and the `Msg`/`Effect` update loop.
 
 pub mod clipboard;
+mod links;
 pub mod message;
 mod prompt;
 pub mod refresh;
@@ -13,12 +14,14 @@ use std::path::PathBuf;
 
 use crate::browser::Entry;
 use crate::images::ImageStore;
+use crate::links::NoteIndex;
 use crate::note_meta::NoteMetaCache;
 use crate::reader::{self, ImagePicker, Reader};
 use crate::ui::theme::Theme;
 use crate::zellij_images::DEFAULT_CELL;
 
 pub use clipboard::Clipboard;
+pub use links::{LinkChooser, LinkChooserView, PendingLinkCreate, ReaderLinkView, ReaderPosition};
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
 
@@ -73,6 +76,20 @@ pub struct App {
     pub terminal_height: u16,
     /// The note open in the reader, or `None` while browsing.
     pub reader: Option<Reader>,
+    /// In-memory link index for the vault root.
+    pub index: NoteIndex,
+    /// Whether `[[wikilinks]]` are indexed and rendered.
+    pub wikilinks: bool,
+    /// Notes visited before the current reader position.
+    pub reader_history: Vec<ReaderPosition>,
+    /// Digits typed in the reader for numbered link navigation.
+    pub link_entry: Option<String>,
+    /// Ambiguous-link chooser, when open.
+    pub link_chooser: Option<LinkChooser>,
+    /// Unresolved-link creation confirmation, when open.
+    pub link_create: Option<PendingLinkCreate>,
+    /// Transient reader link message, such as `no link 4`.
+    pub link_notice: Option<String>,
     /// Process-wide image store the reader prefetches through. The event loop
     /// drains its completions and refreshes the open reader.
     pub images: ImageStore,
@@ -118,6 +135,7 @@ pub struct App {
 impl App {
     /// Create a browser for `notes_dir` with an initial listing.
     pub fn new(notes_dir: PathBuf, entries: Vec<Entry>) -> Self {
+        let index = NoteIndex::scan(&notes_dir, true);
         Self {
             root: notes_dir.clone(),
             notes_dir,
@@ -129,6 +147,13 @@ impl App {
             terminal_width: 80,
             terminal_height: 24,
             reader: None,
+            index,
+            wikilinks: true,
+            reader_history: Vec::new(),
+            link_entry: None,
+            link_chooser: None,
+            link_create: None,
+            link_notice: None,
             images: ImageStore::shared(),
             image_picker: None,
             zellij_painter: false,
@@ -166,7 +191,7 @@ impl App {
             .as_mut()
             .map(|reader| reader.resize(reading_width(width), reading_height(height)));
         if let Some(Err(error)) = resized {
-            self.reader = None;
+            self.close_reader();
             self.status = None;
             self.error = Some(error.to_string());
         }
@@ -178,13 +203,14 @@ impl App {
     /// completions. A render failure closes the reader and reports in the
     /// browser message row, like a resize failure.
     pub fn refresh_reader_images(&mut self) {
-        let Some(reader) = self.reader.as_mut() else {
-            return;
+        let error = match self.reader.as_mut() {
+            Some(reader) => reader.refresh_images().err().map(|error| error.to_string()),
+            None => return,
         };
-        if let Err(error) = reader.refresh_images() {
-            self.reader = None;
+        if let Some(error) = error {
+            self.close_reader();
             self.status = None;
-            self.error = Some(error.to_string());
+            self.error = Some(error);
         }
     }
 

@@ -1,0 +1,334 @@
+use std::fs;
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use naskah::app::{App, Effect, Msg};
+use naskah::browser;
+use tempfile::TempDir;
+
+fn write(root: &Path, relative: &str, contents: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create fixture directory");
+    }
+    fs::write(path, contents).expect("write fixture note");
+}
+
+fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+}
+
+fn entry_app(root: &Path, selected: &str) -> App {
+    let entries = browser::list(root).expect("list notes");
+    let mut app = App::new(root.to_path_buf(), entries);
+    app.resize(80, 24);
+    app.cursor = app
+        .entries
+        .iter()
+        .position(|entry| entry.name == selected)
+        .unwrap_or_else(|| panic!("missing browser entry {selected}"));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.reader.is_some(), "reader did not open");
+    app
+}
+
+fn home_vault() -> (TempDir, App) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path();
+    write(
+        root,
+        "index.md",
+        "\
+# Home
+
+[Target](target.md)
+[Missing](missing.md)
+[Anchor](target.md#details)
+[Web](https://example.com)
+[[Wiki]]
+",
+    );
+    write(root, "target.md", "# Target\n\nSome text.\n\n## Details\n");
+    write(root, "wiki.md", "# Wiki\n");
+    let app = entry_app(root, "index.md");
+    (temp, app)
+}
+
+#[test]
+fn number_entry_previews_and_follows_into_reader_history() {
+    let (temp, mut app) = home_vault();
+
+    press(&mut app, KeyCode::Char('1'));
+    assert_eq!(app.link_entry.as_deref(), Some("1"));
+    let view = app.reader_link_view();
+    assert!(
+        view.help
+            .as_deref()
+            .is_some_and(|help| help.contains("1 → target.md") && help.contains("Enter follow"))
+    );
+
+    let effects = press(&mut app, KeyCode::Enter);
+    assert!(effects.is_empty());
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("target.md")
+    );
+    assert_eq!(app.reader_history.len(), 1);
+    assert_eq!(app.reader_history[0].path, temp.path().join("index.md"));
+    assert!(app.link_entry.is_none());
+
+    press(&mut app, KeyCode::Char('b'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("index.md")
+    );
+    assert!(app.reader_history.is_empty());
+
+    press(&mut app, KeyCode::Char('b'));
+    assert!(app.reader.is_none());
+}
+
+#[test]
+fn backspace_at_the_start_of_history_returns_to_the_browser() {
+    let (temp, mut app) = home_vault();
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.reader.is_none());
+
+    let mut app = entry_app(temp.path(), "index.md");
+    press(&mut app, KeyCode::Backspace);
+    assert!(app.reader.is_none());
+}
+
+#[test]
+fn multi_digit_entry_edits_and_invalid_numbers_report_no_link() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let links = (1..=12)
+        .map(|index| format!("[L{index}](target.md)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write(temp.path(), "index.md", &format!("# Home\n\n{links}\n"));
+    write(temp.path(), "target.md", "# Target\n");
+    let mut app = entry_app(temp.path(), "index.md");
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.link_entry.as_deref(), Some("1"));
+    press(&mut app, KeyCode::Char('2'));
+    let view = app.reader_link_view();
+    assert!(
+        view.help
+            .as_deref()
+            .is_some_and(|help| help.contains("12 → target.md"))
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("target.md")
+    );
+
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('0'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.link_notice.as_deref(), Some("no link 0"));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("index.md")
+    );
+
+    press(&mut app, KeyCode::Char('9'));
+    press(&mut app, KeyCode::Char('9'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.link_notice.as_deref(), Some("no link 99"));
+    assert!(app.link_entry.is_none());
+}
+
+#[test]
+fn escape_and_other_keys_cancel_pending_number_entry() {
+    let (temp, mut app) = home_vault();
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.link_entry.is_none());
+    assert!(app.reader.is_some());
+
+    press(&mut app, KeyCode::Char('1'));
+    let effects = press(&mut app, KeyCode::Char('e'));
+    assert!(app.link_entry.is_none());
+    assert_eq!(
+        effects,
+        vec![Effect::OpenEditor {
+            path: temp.path().join("index.md"),
+        }]
+    );
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Backspace);
+    assert!(app.link_entry.is_none());
+    press(&mut app, KeyCode::Backspace);
+    assert!(
+        app.reader.is_none(),
+        "empty history falls back to the browser"
+    );
+}
+
+#[test]
+fn following_an_anchor_opens_the_target_and_scrolls_to_the_heading() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    write(
+        temp.path(),
+        "index.md",
+        "# Home\n\n[Anchor](target.md#details)\n",
+    );
+    let body = (0..30)
+        .map(|index| format!("Paragraph {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    write(
+        temp.path(),
+        "target.md",
+        &format!("# Target\n\n{body}\n\n## Details\n\nMore text.\n"),
+    );
+    let mut app = entry_app(temp.path(), "index.md");
+    app.resize(80, 10);
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+
+    let reader = app.reader.as_ref().expect("reader");
+    assert_eq!(reader.path(), temp.path().join("target.md"));
+    assert!(
+        reader.scroll() > 0,
+        "target heading was not scrolled into view"
+    );
+}
+
+#[test]
+fn external_links_request_the_opener_effect() {
+    let (_temp, mut app) = home_vault();
+
+    press(&mut app, KeyCode::Char('4'));
+    let effects = press(&mut app, KeyCode::Enter);
+
+    assert_eq!(
+        effects,
+        vec![Effect::OpenExternal {
+            url: "https://example.com".to_owned(),
+        }]
+    );
+    assert!(app.reader.is_some());
+    assert!(app.reader_history.is_empty());
+}
+
+#[test]
+fn unresolved_links_confirm_create_a_blank_note_and_open_it() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    write(
+        temp.path(),
+        "index.md",
+        "# Home\n\n[Missing](missing.md)\n[[New]]\n[Deep](<nested/space note.md>)\n",
+    );
+    let mut app = entry_app(temp.path(), "index.md");
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.link_create.is_some());
+    let view = app.reader_link_view();
+    assert!(
+        view.help
+            .as_deref()
+            .is_some_and(|help| help.contains("create note? (y/N)"))
+    );
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.link_create.is_none());
+    assert!(!temp.path().join("missing.md").exists());
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
+
+    let missing = temp.path().join("missing.md");
+    assert!(missing.exists());
+    assert_eq!(fs::read_to_string(&missing).expect("read new note"), "");
+    assert_eq!(app.reader.as_ref().expect("reader").path(), missing);
+    assert_eq!(app.reader_history.len(), 1);
+
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("New.md")
+    );
+
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("nested/space note.md")
+    );
+}
+
+#[test]
+fn ambiguous_links_open_a_numbered_chooser() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    write(temp.path(), "index.md", "# Home\n\n[Shared](Shared)\n");
+    write(temp.path(), "a/Shared.md", "# Shared A\n");
+    write(temp.path(), "b/Shared.md", "# Shared B\n");
+    let mut app = entry_app(temp.path(), "index.md");
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.link_chooser.is_some());
+    let view = app.reader_link_view();
+    assert!(view.chooser.is_some());
+    let choices = &view.chooser.as_ref().expect("chooser view").choices;
+    assert_eq!(choices.len(), 2);
+    assert!(choices[0].contains("a/Shared.md"));
+    assert!(choices[1].contains("b/Shared.md"));
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.link_chooser.is_none());
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("index.md")
+    );
+
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("b/Shared.md")
+    );
+    assert_eq!(app.reader_history.len(), 1);
+}
+
+#[test]
+fn missing_anchor_notice_is_shown_after_opening_the_target_at_top() {
+    let (_temp, mut app) = home_vault();
+    press(&mut app, KeyCode::Char('q'));
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    write(temp.path(), "index.md", "# Home\n\n[Bad](target.md#nope)\n");
+    write(
+        temp.path(),
+        "target.md",
+        "# Target\n\nSome text.\n\n## Details\n",
+    );
+    let mut app = entry_app(temp.path(), "index.md");
+    app.entries = browser::list(temp.path()).expect("list");
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("target.md")
+    );
+    assert_eq!(app.reader.as_ref().expect("reader").scroll(), 0);
+    assert_eq!(app.link_notice.as_deref(), Some("heading not found"));
+    assert_eq!(app.reader_history.len(), 1);
+}

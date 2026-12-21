@@ -25,6 +25,9 @@ pub enum Msg {
     WatcherEvent { dir: PathBuf },
     /// The open note changed on disk and should be re-rendered.
     NoteChanged { path: PathBuf },
+    /// A coalesced watcher batch names vault paths for the link index, or asks
+    /// for a full metadata fast-path rescan when no paths are available.
+    VaultChanged { paths: Vec<PathBuf>, rescan: bool },
     /// A refreshed listing for the current directory arrived.
     RefreshLoaded { dir: PathBuf, entries: Vec<Entry> },
     /// A refresh (or the watcher itself) failed; the listing is unchanged.
@@ -47,4 +50,6 @@ pub enum Effect {
     /// Open `path` in the external editor. The event loop suspends the
     /// terminal around the editor and refreshes afterwards.
     OpenEditor { path: PathBuf },
+    /// Open an external URL with the configured link opener.
+    OpenExternal { url: String },
 }

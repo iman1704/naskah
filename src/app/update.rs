@@ -42,6 +42,10 @@ impl App {
                 self.apply_note_changed(&path);
                 Vec::new()
             }
+            Msg::VaultChanged { paths, rescan } => {
+                self.apply_vault_changed(&paths, rescan);
+                Vec::new()
+            }
             Msg::RefreshLoaded { dir, entries } => {
                 self.apply_refresh(&dir, entries);
                 Vec::new()
@@ -155,23 +159,35 @@ impl App {
     /// Read and render a note into the reader. Read or render failures stay in
     /// the browser and appear in the message row.
     fn open_reader(&mut self, path: &Path) {
+        self.reader_history.clear();
+        self.reset_reader_link_state();
+        let _ = self.open_reader_keep_history(path);
+    }
+
+    /// Open a note in the reader without touching the navigation history.
+    pub(super) fn open_reader_keep_history(&mut self, path: &Path) -> bool {
+        // A metadata fast-path rescan catches changes that happened before
+        // the watcher reported them without reparsing unchanged notes.
+        self.index.rescan();
         let open = if self.zellij_painter {
-            Reader::open_zellij_with_theme(
+            Reader::open_zellij_with_theme_and_wikilinks(
                 path,
                 reading_width(self.terminal_width),
                 reading_height(self.terminal_height),
                 self.zellij_cell,
                 self.images.clone(),
                 &self.theme,
+                self.wikilinks,
             )
         } else {
-            Reader::open_with_theme(
+            Reader::open_with_theme_and_wikilinks(
                 path,
                 reading_width(self.terminal_width),
                 reading_height(self.terminal_height),
                 self.image_picker.clone(),
                 self.images.clone(),
                 &self.theme,
+                self.wikilinks,
             )
         };
         match open {
@@ -179,10 +195,13 @@ impl App {
                 self.reader = Some(reader);
                 self.status = None;
                 self.error = None;
+                self.reset_reader_link_state();
+                true
             }
             Err(error) => {
                 self.status = None;
                 self.error = Some(error.to_string());
+                false
             }
         }
     }
@@ -198,19 +217,51 @@ impl App {
             return Vec::new();
         }
 
+        if self.link_create.is_some() {
+            return self.handle_create_key(key);
+        }
+        if self.link_chooser.is_some() {
+            return self.handle_chooser_key(key);
+        }
+
+        if self.link_entry.is_some() {
+            let digit = matches!(key.code, KeyCode::Char(character) if character.is_ascii_digit())
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                _ if digit => {
+                    if let KeyCode::Char(character) = key.code {
+                        self.push_link_digit(character);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Backspace => {
+                    self.pop_link_digit();
+                    return Vec::new();
+                }
+                KeyCode::Esc => {
+                    self.link_entry = None;
+                    return Vec::new();
+                }
+                KeyCode::Enter => return self.follow_pending_link(),
+                _ => self.link_entry = None,
+            }
+        }
+
         if matches!(
             key.code,
-            KeyCode::Char('q')
-                | KeyCode::Char('h')
-                | KeyCode::Esc
-                | KeyCode::Left
-                | KeyCode::Backspace
+            KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Left
         ) {
-            self.reader = None;
+            self.close_reader();
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::Char('b') | KeyCode::Backspace) {
+            self.go_back_from_reader();
             return Vec::new();
         }
 
         self.error = None;
+        self.link_notice = None;
         if matches!(key.code, KeyCode::Char('e')) && key.modifiers.is_empty() {
             let Some(reader) = self.reader.as_ref() else {
                 return Vec::new();
@@ -218,6 +269,15 @@ impl App {
             return vec![Effect::OpenEditor {
                 path: reader.path().to_path_buf(),
             }];
+        }
+
+        if let KeyCode::Char(character) = key.code
+            && character.is_ascii_digit()
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.link_entry = Some(character.to_string());
+            return Vec::new();
         }
 
         let Some(reader) = self.reader.as_mut() else {

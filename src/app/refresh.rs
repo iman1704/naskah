@@ -6,7 +6,7 @@
 //! the entry set is unchanged only modification times are updated, so note
 //! dates stay fresh without moving anything.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::App;
 use crate::browser::Entry;
@@ -56,6 +56,28 @@ impl App {
         self.watcher_error = Some(error);
     }
 
+    /// Apply one coalesced batch of vault watcher paths to the link index.
+    ///
+    /// Only the reported notes are re-extracted; resolution is derived from
+    /// the current entries on demand, so the next query sees the new targets
+    /// without reparsing any other note. Path-less events request a full
+    /// metadata fast-path rescan.
+    pub fn apply_vault_changed(&mut self, paths: &[PathBuf], rescan: bool) {
+        if rescan {
+            self.index.rescan();
+        } else {
+            self.index.refresh_paths(paths);
+        }
+    }
+
+    /// Re-extract `path` immediately after the external editor exits, then
+    /// reload it when the reader is still showing that note. The forced read
+    /// keeps link numbers and targets correct without waiting for the watcher.
+    pub fn apply_editor_exit(&mut self, path: &Path) {
+        self.index.reindex_file(path);
+        self.apply_note_changed(path);
+    }
+
     /// Re-render the open note after it changed on disk, keeping the
     /// approximate reading position.
     ///
@@ -65,16 +87,22 @@ impl App {
     /// be read or rendered, the reader closes and the failure appears in the
     /// browser message row.
     pub fn apply_note_changed(&mut self, path: &Path) {
-        let Some(reader) = self.reader.as_mut() else {
-            return;
-        };
-        if reader.path() != path {
+        if self
+            .reader
+            .as_ref()
+            .is_none_or(|reader| reader.path() != path)
+        {
             return;
         }
-        if let Err(error) = reader.reload() {
-            self.reader = None;
+        self.index.refresh_path(path);
+        let error = match self.reader.as_mut() {
+            Some(reader) => reader.reload().err().map(|error| error.to_string()),
+            None => None,
+        };
+        if let Some(error) = error {
+            self.close_reader();
             self.status = None;
-            self.error = Some(error.to_string());
+            self.error = Some(error);
         }
     }
 }
@@ -286,5 +314,57 @@ mod tests {
 
         assert!(app.reader.is_none());
         assert!(app.error.is_some());
+    }
+
+    #[test]
+    fn vault_changed_reindexes_reported_files_only() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        std::fs::write(root.join("index.md"), "# Index\n\n[[Old Title]]\n").expect("write");
+        std::fs::write(root.join("target.md"), "# Old Title\n").expect("write");
+        std::fs::write(root.join("other.md"), "[one](a.md)\n").expect("write");
+        let mut app = App::new(root.to_path_buf(), Vec::new());
+        assert!(matches!(
+            app.index
+                .resolve(Path::new("index.md"), 0)
+                .map(|resolution| resolution.state),
+            Some(crate::links::ResolveState::Resolved(_))
+        ));
+
+        std::fs::write(root.join("target.md"), "# New Title\n").expect("rewrite target");
+        std::fs::write(root.join("other.md"), "[two](b.md)\n").expect("rewrite other");
+        app.update(crate::app::Msg::VaultChanged {
+            paths: vec![root.join("target.md")],
+            rescan: false,
+        });
+
+        assert_eq!(
+            app.index
+                .resolve(Path::new("index.md"), 0)
+                .map(|resolution| resolution.state),
+            Some(crate::links::ResolveState::Unresolved)
+        );
+        assert_eq!(
+            app.index.outlinks(Path::new("other.md")).expect("outlinks")[0].target,
+            "a.md",
+            "an unreported file is not re-extracted"
+        );
+    }
+
+    #[test]
+    fn editor_exit_reindexes_the_edited_file_without_a_reader() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let path = root.join("note.md");
+        std::fs::write(&path, "# Note\n\n[one](a.md)\n").expect("write");
+        let mut app = App::new(root.to_path_buf(), Vec::new());
+
+        std::fs::write(&path, "# Note\n\n[two](b.md)\n").expect("rewrite");
+        app.apply_editor_exit(&path);
+
+        assert_eq!(
+            app.index.outlinks(Path::new("note.md")).expect("outlinks")[0].target,
+            "b.md"
+        );
     }
 }

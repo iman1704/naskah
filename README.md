@@ -43,6 +43,11 @@ notes_dir = ""
 editor = ""
 # Set to false to skip fetching remote images in the reader.
 fetch_remote_images = true
+# Treat [[wikilinks]] as followable links.
+wikilinks = true
+# External-link opener. Empty uses the platform default (open on macOS,
+# xdg-open elsewhere).
+link_opener = ""
 # Theme name. Loads themes/<name>/theme.toml next to this file.
 # Empty or "default" uses the built-in palette.
 theme = ""
@@ -65,11 +70,13 @@ Core keys (`?` shows the full reference in-app):
 - `e` — edit note in external editor
 - `space` / `v` — select one / select range, `esc` — clear selection
 - `a` / `A` — new note / new folder, `R` — rename, `y` / `x` / `p` — copy / cut / paste, `d` — move to trash
+- In the reader, type a link number then `enter` to follow it; `b` / `backspace` go back through reader history
 
 ## Features
 
 - Directory-based browser for folders and `*.md` files, with vim-style navigation.
 - Embedded markdown reader powered by [pulldown-cmark-mdcat](https://crates.io/crates/pulldown-cmark-mdcat), with a centered reading column and images on Kitty/Ghostty with Zellij compatibility.
+- Numbered internal, wikilink, and external links in the reader, with anchor scrolling, follow history, an ambiguous-target chooser, external opening, and create-from-unresolved.
 - Live refresh when notes or folders change on disk, keeping the cursor and selections in place.
 - Edit notes in your own editor.
 - File management: create, rename, copy, cut/paste, and trash (soft-delete, recoverable).

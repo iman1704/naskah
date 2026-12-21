@@ -1024,3 +1024,78 @@ fn theme_frame_colors_fill_the_whole_screen() {
     let buffer = render_buffer(&mut app, 80, 24);
     assert!(buffer.content().iter().all(|cell| cell.bg == background));
 }
+
+#[test]
+fn reader_pending_number_shows_the_preview_and_follow_help() {
+    let (_temp, mut app) = reader_app("# Title\n\n[link](https://example.com).\n");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+
+    press(&mut app, KeyCode::Char('1'));
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("1 → https://example.com"), "{text}");
+    assert!(text.contains("Enter follow"), "{text}");
+    assert!(text.contains("Esc cancel"), "{text}");
+
+    press(&mut app, KeyCode::Esc);
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("scroll"), "{text}");
+    assert!(!text.contains("Enter follow"), "{text}");
+
+    press(&mut app, KeyCode::Char('0'));
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("0 → no link"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("no link 0"), "{text}");
+    assert!(app.reader.is_some());
+}
+
+#[test]
+fn reader_narrow_pending_preview_truncates_without_panicking() {
+    let (_temp, mut app) =
+        reader_app("# Title\n\n[long link text](https://example.com/a/very/long/target)\n");
+    app.update(Msg::Resize {
+        width: 22,
+        height: 8,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('1'));
+
+    let text = render(&mut app, 22, 8);
+    assert!(text.contains('…'), "{text}");
+    assert!(app.reader.is_some());
+}
+
+#[test]
+fn reader_ambiguous_chooser_renders_candidates_overlay() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    fs::write(temp.path().join("index.md"), "# Home\n\n[shared](Shared)\n").expect("write");
+    fs::create_dir_all(temp.path().join("a")).expect("mkdir");
+    fs::create_dir_all(temp.path().join("b")).expect("mkdir");
+    fs::write(temp.path().join("a/Shared.md"), "# Shared A\n").expect("write");
+    fs::write(temp.path().join("b/Shared.md"), "# Shared B\n").expect("write");
+    let entries = naskah::browser::list(temp.path()).expect("list");
+    let mut app = App::new(temp.path().to_path_buf(), entries);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    app.cursor = app
+        .entries
+        .iter()
+        .position(|entry| entry.name == "index.md")
+        .expect("index entry");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("choose a link number"), "{text}");
+    assert!(text.contains("Choose link 1 (2 matches)"), "{text}");
+    assert!(text.contains("a/Shared.md"), "{text}");
+    assert!(text.contains("b/Shared.md"), "{text}");
+}
