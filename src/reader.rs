@@ -15,6 +15,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::images::{ImageStore, collect_assets, resolve_reference};
 use crate::links::{
@@ -45,10 +46,30 @@ pub const MAX_WIDTH: u16 = 100;
 /// Rows reserved for the reader header and help row.
 pub const CHROME_ROWS: u16 = 2;
 
+/// Size and modification time of a note file when it was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
 /// A note loaded into the embedded reader.
 pub struct Reader {
     path: PathBuf,
     source: String,
+    /// File stamp of the source last read for this note.
+    stamp: Option<FileStamp>,
     content: Text<'static>,
     width: u16,
     viewport: usize,
@@ -89,6 +110,7 @@ impl std::fmt::Debug for Reader {
 struct LoadedNote {
     path: PathBuf,
     source: String,
+    stamp: Option<FileStamp>,
     content: Text<'static>,
     width: u16,
     environment: Option<Environment>,
@@ -110,6 +132,7 @@ fn load(
         path: path.to_path_buf(),
         source,
     })?;
+    let stamp = file_stamp(path);
     let overlays = want_overlays && has_overlay_assets(&raw);
     let (source, links) = prepare_source(path, &raw, wikilinks, overlays);
     let environment = render_environment(path);
@@ -118,6 +141,7 @@ fn load(
     Ok(LoadedNote {
         path: path.to_path_buf(),
         source,
+        stamp,
         content,
         width,
         environment,
@@ -174,6 +198,7 @@ impl Reader {
         let LoadedNote {
             path: loaded_path,
             source,
+            stamp,
             mut content,
             width: loaded_width,
             environment,
@@ -188,6 +213,7 @@ impl Reader {
         let reader = Self {
             path: loaded_path,
             source,
+            stamp,
             content,
             width: loaded_width,
             viewport,
@@ -252,6 +278,7 @@ impl Reader {
         let LoadedNote {
             path: loaded_path,
             source,
+            stamp,
             content,
             width: loaded_width,
             environment,
@@ -262,6 +289,7 @@ impl Reader {
         let mut reader = Self {
             path: loaded_path,
             source,
+            stamp,
             content,
             width: loaded_width,
             viewport,
@@ -383,6 +411,20 @@ impl Reader {
         Ok(())
     }
 
+    /// Re-read the note when its file stamp changed since the last load.
+    ///
+    /// Watcher reports use this: a duplicate report for a note already loaded
+    /// or just reloaded at the current size and modification time is a no-op.
+    /// A missing or unreadable file falls through to [`Self::reload`] so the
+    /// caller still sees the read error.
+    pub fn reload_if_changed(&mut self) -> Result<(), ReaderError> {
+        let current = file_stamp(&self.path);
+        if current.is_some() && current == self.stamp {
+            return Ok(());
+        }
+        self.reload()
+    }
+
     /// Re-read the note from disk and re-render it at the current width,
     /// keeping the approximate reading position.
     pub fn reload(&mut self) -> Result<(), ReaderError> {
@@ -396,6 +438,7 @@ impl Reader {
             path: self.path.clone(),
             source,
         })?;
+        let stamp = file_stamp(&self.path);
         let overlays = self.picker.is_some() && has_overlay_assets(&raw);
         let (source, links) = prepare_source(&self.path, &raw, self.wikilinks, overlays);
         let mut content = render(
@@ -414,6 +457,7 @@ impl Reader {
             content = finish_content(content, &links, self.render_theme.link_style);
         }
         self.source = source;
+        self.stamp = stamp;
         self.content = content;
         self.links = links;
         self.overlays = overlays;
@@ -1128,6 +1172,48 @@ mod tests {
 
         assert!(matches!(
             reader.reload().expect_err("reload must fail"),
+            ReaderError::Read { .. }
+        ));
+    }
+
+    #[test]
+    fn reload_if_changed_reloads_a_saved_note() {
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("note.md");
+        fs::write(&path, "Hello\n").expect("write note");
+        let mut reader = Reader::open(&path, 40, 5, None, ImageStore::new()).expect("open reader");
+
+        fs::write(&path, "Hello updated\n").expect("rewrite note");
+        reader.reload_if_changed().expect("reload");
+
+        assert!(rendered_text(&reader).contains("Hello updated"));
+    }
+
+    #[test]
+    fn reload_if_changed_skips_an_unchanged_stamp_and_reports_removed_notes() {
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("note.md");
+        fs::write(&path, "# Note\n\nfirst\n").expect("write note");
+        let mut reader = Reader::open(&path, 40, 5, None, ImageStore::new()).expect("open reader");
+        let before = fs::metadata(&path).expect("metadata").modified().ok();
+        let size = fs::metadata(&path).expect("metadata").len();
+
+        fs::write(&path, "# Note\n\nother\n").expect("rewrite note");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open note");
+        if let Some(before) = before {
+            file.set_modified(before).expect("restore mtime");
+        }
+        drop(file);
+        assert_eq!(fs::metadata(&path).expect("metadata").len(), size);
+        reader.reload_if_changed().expect("skipped reload");
+        assert!(rendered_text(&reader).contains("first"));
+
+        fs::remove_file(&path).expect("remove note");
+        assert!(matches!(
+            reader.reload_if_changed().expect_err("reload must fail"),
             ReaderError::Read { .. }
         ));
     }
