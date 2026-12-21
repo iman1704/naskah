@@ -15,7 +15,7 @@ Parses the metadata shown for a markdown note — its front-matter description, 
 - Reading time is `ceil(words / 200)` minutes, with zero words giving zero minutes.
 - Formats footer counts: exact below 1000, one decimal `k` from 1000 (dropping a trailing `.0`), singular `1 word`, and `N min`.
 - `NoteMetaCache` is a process-local map keyed by path. It stores the parsed metadata beside the file's modification time and length; metadata is reused while that stamp is unchanged, and a new path, changed stamp, or missing path is a miss. Missing or unreadable files produce no entry and are retried later.
-- `retain` drops entries for paths no longer in the listing; `cached` is a pure lookup the UI can use without touching the disk.
+- `invalidate` drops cached metadata for one path so the next `get` re-reads it; `retain` drops entries for paths no longer in the listing; `cached` is a pure lookup the UI can use without touching the disk.
 
 ## What it does not handle
 
@@ -52,6 +52,7 @@ impl NoteMetaCache {
     pub fn new() -> Self;
     pub fn get(&mut self, path: &Path) -> Option<&NoteMeta>;
     pub fn cached(&self, path: &Path) -> Option<&NoteMeta>;
+    pub fn invalidate(&mut self, path: &Path);
     pub fn retain(&mut self, keep: impl FnMut(&Path) -> bool);
 }
 ```
@@ -59,6 +60,7 @@ impl NoteMetaCache {
 - `parse` returns a `NoteMeta` with `description: None` when there is no usable front matter and a body word count from after the block.
 - `get` stats the file, reuses cached metadata while its modification time and length match, otherwise reads and parses the note. A stat or read failure removes any stale entry and returns `None`.
 - `cached` never touches the filesystem and returns only metadata already loaded by `get`.
+- `invalidate` removes one cached path without touching the disk; the app calls it when the watcher reports a note changed so the next load parses fresh content.
 - `retain` prunes cache entries; the app calls it after listing loads and refreshes.
 - The cache implements `Default`; nothing is persisted.
 

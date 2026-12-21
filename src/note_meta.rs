@@ -169,6 +169,11 @@ impl NoteMetaCache {
         self.entries.get(path).map(|cached| &cached.meta)
     }
 
+    /// Drop cached metadata for `path` so the next [`Self::get`] re-reads it.
+    pub fn invalidate(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
     /// Drop every cached path for which `keep` returns `false`.
     pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         self.entries.retain(|path, _| keep(path));
@@ -312,6 +317,26 @@ mod tests {
 
         fs::write(&path, "---\ndescription: Second\n---\nbody\n").expect("rewrite note");
         set_mtime(&path, stamp + Duration::from_secs(1));
+        assert_eq!(
+            cache
+                .get(&path)
+                .and_then(|meta| meta.description.as_deref()),
+            Some("Second")
+        );
+    }
+
+    #[test]
+    fn invalidate_forces_the_next_get_to_reread() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("note.md");
+        let stamp = write_note(&path, "First");
+        let mut cache = NoteMetaCache::new();
+        cache.get(&path);
+
+        fs::write(&path, "---\ndescription: Second\n---\nbody\n").expect("rewrite note");
+        set_mtime(&path, stamp);
+        cache.invalidate(&path);
+        assert!(cache.cached(&path).is_none());
         assert_eq!(
             cache
                 .get(&path)
