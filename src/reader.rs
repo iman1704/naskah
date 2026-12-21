@@ -17,6 +17,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::images::{ImageStore, collect_assets, resolve_reference};
+use crate::links::{
+    RenderLink, escape_markdown_text, render_links, rewrite_links, rewrite_links_plain,
+};
 use crate::ui::theme::{ReaderRenderTheme, Theme};
 use crate::zellij_images::{ZellijImages, marker_line};
 use pulldown_cmark::{Event, Parser, Tag};
@@ -27,7 +30,8 @@ use pulldown_cmark_mdcat::resources::ResourceUrlHandler;
 use pulldown_cmark_mdcat::{Environment, markdown_options, strip_frontmatter};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Text};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span, Text};
 use thiserror::Error;
 use url::Url;
 
@@ -56,6 +60,12 @@ pub struct Reader {
     images: ImageStore,
     picker: Option<ImagePicker>,
     widget: MdcatWidgetState,
+    /// Labels and footer rows for the Tier 0 links in this note.
+    links: Vec<RenderLink>,
+    /// Whether this note is drawn through the image-overlay widget path.
+    overlays: bool,
+    /// Whether `[[wikilinks]]` are part of the rendered markdown.
+    wikilinks: bool,
     /// Placeholder-free image painter for Zellij. When set, the reader
     /// renders text only and the painter emits the images around each frame.
     zellij: Option<ZellijImages>,
@@ -83,6 +93,8 @@ struct LoadedNote {
     width: u16,
     environment: Option<Environment>,
     images: ImageStore,
+    links: Vec<RenderLink>,
+    overlays: bool,
 }
 
 /// Read `path` and render it for a column `width` cells wide.
@@ -91,12 +103,15 @@ fn load(
     width: u16,
     images: ImageStore,
     render_theme: &ReaderRenderTheme,
+    wikilinks: bool,
+    want_overlays: bool,
 ) -> Result<LoadedNote, ReaderError> {
-    let source = fs::read_to_string(path).map_err(|source| ReaderError::Read {
+    let raw = fs::read_to_string(path).map_err(|source| ReaderError::Read {
         path: path.to_path_buf(),
         source,
     })?;
-    let source = unique_image_alts(&source);
+    let overlays = want_overlays && has_overlay_assets(&raw);
+    let (source, links) = prepare_source(path, &raw, wikilinks, overlays);
     let environment = render_environment(path);
     let width = width.max(1);
     let content = render(environment.as_ref(), &source, width, render_theme)?;
@@ -107,6 +122,8 @@ fn load(
         width,
         environment,
         images,
+        links,
+        overlays,
     })
 }
 
@@ -139,22 +156,51 @@ impl Reader {
         images: ImageStore,
         theme: &Theme,
     ) -> Result<Self, ReaderError> {
+        Self::open_with_theme_and_wikilinks(path, width, viewport, picker, images, theme, true)
+    }
+
+    /// [`Reader::open_with_theme`] with the configured wikilink switch.
+    pub fn open_with_theme_and_wikilinks(
+        path: &Path,
+        width: u16,
+        viewport: usize,
+        picker: Option<ImagePicker>,
+        images: ImageStore,
+        theme: &Theme,
+        wikilinks: bool,
+    ) -> Result<Self, ReaderError> {
         let render_theme = theme.reader_render_theme();
-        let loaded = load(path, width, images, &render_theme)?;
-        let lines = loaded.content.lines.len();
+        let with_picker = picker.is_some();
+        let LoadedNote {
+            path: loaded_path,
+            source,
+            mut content,
+            width: loaded_width,
+            environment,
+            images: loaded_images,
+            links,
+            overlays,
+        } = load(path, width, images, &render_theme, wikilinks, with_picker)?;
+        if !overlays {
+            content = finish_content(content, &links, render_theme.link_style);
+        }
+        let lines = content.lines.len();
         let reader = Self {
-            path: loaded.path,
-            source: loaded.source,
-            content: loaded.content,
-            width: loaded.width,
+            path: loaded_path,
+            source,
+            content,
+            width: loaded_width,
             viewport,
             scroll: 0,
             lines,
-            environment: loaded.environment,
+            environment,
             render_theme,
-            images: loaded.images,
+            images: loaded_images,
             picker,
             widget: MdcatWidgetState::new(),
+            links,
+            overlays,
+            wikilinks,
             zellij: None,
         };
         if reader.picker.is_some() {
@@ -189,21 +235,46 @@ impl Reader {
         images: ImageStore,
         theme: &Theme,
     ) -> Result<Self, ReaderError> {
+        Self::open_zellij_with_theme_and_wikilinks(path, width, viewport, cell, images, theme, true)
+    }
+
+    /// [`Reader::open_zellij_with_theme`] with the configured wikilink switch.
+    pub fn open_zellij_with_theme_and_wikilinks(
+        path: &Path,
+        width: u16,
+        viewport: usize,
+        cell: (u16, u16),
+        images: ImageStore,
+        theme: &Theme,
+        wikilinks: bool,
+    ) -> Result<Self, ReaderError> {
         let render_theme = theme.reader_render_theme();
-        let loaded = load(path, width, images, &render_theme)?;
+        let LoadedNote {
+            path: loaded_path,
+            source,
+            content,
+            width: loaded_width,
+            environment,
+            images: loaded_images,
+            links,
+            overlays: _,
+        } = load(path, width, images, &render_theme, wikilinks, false)?;
         let mut reader = Self {
-            path: loaded.path,
-            source: loaded.source,
-            content: loaded.content,
-            width: loaded.width,
+            path: loaded_path,
+            source,
+            content,
+            width: loaded_width,
             viewport,
             scroll: 0,
             lines: 0,
-            environment: loaded.environment,
+            environment,
             render_theme,
-            images: loaded.images,
+            images: loaded_images,
             picker: None,
             widget: MdcatWidgetState::new(),
+            links,
+            overlays: false,
+            wikilinks,
             zellij: None,
         };
         reader.prefetch_images();
@@ -215,6 +286,11 @@ impl Reader {
             &reader.images,
             cell,
             reader.width,
+        );
+        reader.content = finish_content(
+            reader.content,
+            &reader.links,
+            reader.render_theme.link_style,
         );
         reader.lines = reader.content.lines.len();
         reader.zellij = Some(painter);
@@ -234,7 +310,7 @@ impl Reader {
 
     /// Whether block images render as terminal graphics.
     pub fn has_images(&self) -> bool {
-        self.picker.is_some()
+        self.overlays
     }
 
     /// Placeholder-free image painter for Zellij, if this reader uses one.
@@ -296,6 +372,10 @@ impl Reader {
                     );
                 }
             }
+            if !self.overlays {
+                let content = std::mem::take(&mut self.content);
+                self.content = finish_content(content, &self.links, self.render_theme.link_style);
+            }
             self.lines = self.content.lines.len();
         }
 
@@ -312,30 +392,32 @@ impl Reader {
             .is_some()
             .then(|| self.capture_anchor())
             .flatten();
-        let source = fs::read_to_string(&self.path).map_err(|source| ReaderError::Read {
+        let raw = fs::read_to_string(&self.path).map_err(|source| ReaderError::Read {
             path: self.path.clone(),
             source,
         })?;
-        let source = unique_image_alts(&source);
-        self.content = render(
+        let overlays = self.picker.is_some() && has_overlay_assets(&raw);
+        let (source, links) = prepare_source(&self.path, &raw, self.wikilinks, overlays);
+        let mut content = render(
             self.environment.as_ref(),
             &source,
             self.width,
             &self.render_theme,
         )?;
-        self.source = source;
-        self.prefetch_images();
         let base_url = self.base_url();
         if self.zellij.is_some()
             && let Some(painter) = self.zellij.as_mut()
         {
-            painter.rebuild(
-                &self.source,
-                &mut self.content,
-                base_url.as_ref(),
-                &self.images,
-            );
+            painter.rebuild(&source, &mut content, base_url.as_ref(), &self.images);
         }
+        if !overlays {
+            content = finish_content(content, &links, self.render_theme.link_style);
+        }
+        self.source = source;
+        self.content = content;
+        self.links = links;
+        self.overlays = overlays;
+        self.prefetch_images();
         self.lines = self.content.lines.len();
 
         self.restore_position(anchor.as_ref(), ratio);
@@ -372,6 +454,8 @@ impl Reader {
                     self.width,
                 );
             }
+            let content = std::mem::take(&mut self.content);
+            self.content = finish_content(content, &self.links, self.render_theme.link_style);
             self.lines = self.content.lines.len();
             self.restore_position(anchor.as_ref(), ratio);
         }
@@ -423,6 +507,30 @@ impl Reader {
     /// Jump to the last page of rendered lines.
     pub fn bottom(&mut self) {
         self.scroll = self.max_scroll();
+    }
+
+    /// Jump to a specific rendered line, clamped to the scrollable range.
+    pub fn scroll_to(&mut self, scroll: usize) {
+        self.scroll = scroll.min(self.max_scroll());
+    }
+
+    /// Scroll to the `occurrence`-th rendered line containing `heading`.
+    ///
+    /// Returns `false` when no such line is present.
+    pub fn scroll_to_heading(&mut self, heading: &str, occurrence: usize) -> bool {
+        let Some(line) = self
+            .content
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line_text(line).contains(heading))
+            .nth(occurrence)
+            .map(|(index, _)| index)
+        else {
+            return false;
+        };
+        self.scroll = line.min(self.max_scroll());
+        true
     }
 
     fn ratio(&self) -> f32 {
@@ -598,6 +706,130 @@ fn unique_image_alts(source: &str) -> String {
     }
     output.push_str(&source[cursor..]);
     output
+}
+
+/// Apply link labels and image-alt uniqueness before rendering.
+fn prepare_source(
+    path: &Path,
+    raw: &str,
+    wikilinks: bool,
+    overlays: bool,
+) -> (String, Vec<RenderLink>) {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let links = render_links(raw, &stem, wikilinks);
+    let mut source = if overlays {
+        rewrite_links_plain(raw, &links, wikilinks)
+    } else {
+        rewrite_links(raw, &links, wikilinks)
+    };
+    if overlays && !links.is_empty() {
+        append_source_footer(&mut source, &links);
+    }
+    (unique_image_alts(&source), links)
+}
+
+/// Whether the image-overlay widget has any work beyond plain text.
+fn has_overlay_assets(source: &str) -> bool {
+    let body = strip_frontmatter(source);
+    Parser::new_ext(body, markdown_options(false)).any(|event| {
+        matches!(
+            event,
+            Event::Start(Tag::Image { .. }) | Event::InlineMath(_) | Event::DisplayMath(_)
+        )
+    })
+}
+
+/// Add the reference list for the image-overlay rendering path, whose text is
+/// produced inside `MdcatWidget` rather than from `Reader::content`.
+///
+/// A zero-width space after `[` keeps mdcat's `remove_reference_line` from
+/// mistaking our rows for its own image references. mdcat numbers an image's
+/// alt text `alt[N]`; if it removes row `[N]:`, an identical-looking footer
+/// row would be removed too.
+fn append_source_footer(source: &mut String, links: &[RenderLink]) {
+    if !source.ends_with('\n') {
+        source.push('\n');
+    }
+    source.push('\n');
+    for (index, link) in links.iter().enumerate() {
+        let row = format!("[\u{200b}{}]: {}", index + 1, link.footer);
+        source.push_str(&escape_markdown_text(&row));
+        source.push_str("  \n");
+    }
+}
+
+/// Remove mdcat's reference rows and inline numbers, then add the link footer.
+fn finish_content(
+    mut content: Text<'static>,
+    links: &[RenderLink],
+    link_style: Style,
+) -> Text<'static> {
+    remove_generated_references(&mut content);
+    if links.is_empty() {
+        return content;
+    }
+
+    content.lines.push(Line::default());
+    for (index, link) in links.iter().enumerate() {
+        content.lines.push(Line::from(vec![
+            Span::styled(format!("[{}]: ", index + 1), link_style),
+            Span::styled(link.footer.clone(), link_style),
+        ]));
+    }
+    content.lines.push(Line::default());
+    content
+}
+
+fn remove_generated_references(content: &mut Text<'static>) {
+    let mut references: Vec<usize> = Vec::new();
+    let mut kept = Vec::with_capacity(content.lines.len());
+    for line in std::mem::take(&mut content.lines) {
+        if let Some(number) = reference_row(&line) {
+            references.push(number);
+        } else {
+            kept.push(line);
+        }
+    }
+    if references.is_empty() {
+        content.lines = kept;
+        return;
+    }
+
+    let numbers: std::collections::HashSet<usize> = references.into_iter().collect();
+    for line in &mut kept {
+        line.spans.retain(|span| {
+            !(auto_label_number(span.content.as_ref())
+                .is_some_and(|number| numbers.contains(&number)))
+        });
+    }
+    while kept
+        .last()
+        .is_some_and(|line| line_text(line).trim().is_empty())
+    {
+        kept.pop();
+    }
+    content.lines = kept;
+}
+
+fn auto_label_number(text: &str) -> Option<usize> {
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() || !inner.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse().ok()
+}
+
+fn reference_row(line: &Line<'_>) -> Option<usize> {
+    let text = line_text(line);
+    let rest = text.strip_prefix('[')?;
+    let (number, _) = rest.split_once("]: ")?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
 }
 
 /// Renderer for image-aware drawing at `width` columns.
@@ -1242,5 +1474,98 @@ mod tests {
 
         assert_eq!(reader.content().lines.len(), lines);
         assert!(!reader.zellij_images().as_ref().expect("painter").is_empty());
+    }
+
+    #[test]
+    fn renders_numbered_link_labels_and_note_footer() {
+        let (_temp, reader) =
+            note("# Title\n\n[one](a.md) [[Wiki]] <https://example.com> https://example.org\n");
+        let text = rendered_text(&reader);
+
+        assert!(text.contains("one[1]"), "{text}");
+        assert!(text.contains("Wiki[2]"), "{text}");
+        assert!(text.contains("https://example.com ↗[3]"), "{text}");
+        assert!(text.contains("https://example.org ↗[4]"), "{text}");
+        assert!(text.contains("[1]: a.md"), "{text}");
+        assert!(text.contains("[2]: Wiki"), "{text}");
+        assert!(text.contains("[3]: https://example.com"), "{text}");
+        assert!(text.contains("[4]: https://example.org"), "{text}");
+        assert!(!text.contains("one[1]["), "{text}");
+    }
+
+    #[test]
+    fn image_reference_numbers_do_not_consume_link_numbers() {
+        let (_temp, reader) = note("![alt](image.png)\n\n[one](a.md)\n");
+        let text = rendered_text(&reader);
+
+        assert!(text.contains("alt"), "{text}");
+        assert!(!text.contains("alt[1]"), "{text}");
+        assert!(text.contains("one[1]"), "{text}");
+        assert!(text.contains("[1]: a.md"), "{text}");
+        assert!(!text.contains("image.png"), "{text}");
+    }
+
+    #[test]
+    fn a_picker_without_images_keeps_the_finished_link_text() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("note.md");
+        fs::write(&path, "# Title\n\n[one](a.md) and https://example.com\n").expect("write");
+        let reader = Reader::open(
+            &path,
+            80,
+            20,
+            Some(ImagePicker::halfblocks()),
+            ImageStore::new(),
+        )
+        .expect("open reader");
+
+        assert!(!reader.has_images());
+        let text = rendered_text(&reader);
+        assert!(text.contains("one[1]"), "{text}");
+        assert!(text.contains("https://example.com ↗[2]"), "{text}");
+        assert!(text.contains("[1]: a.md"), "{text}");
+    }
+
+    #[test]
+    fn widget_path_keeps_link_labels_without_mdcat_numbering() {
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("note.md");
+        write_png(&temp.path().join("tall.png"), 20, 120);
+        fs::write(&path, "[one](a.md)\n\n![Tall image](tall.png)\n").expect("write note");
+        let store = ImageStore::new();
+        let mut reader =
+            Reader::open(&path, 60, 30, Some(kitty_picker()), store.clone()).expect("open reader");
+
+        assert!(reader.has_images());
+        wait_for_images(&store);
+        reader.refresh_images().expect("refresh images");
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("terminal");
+        terminal
+            .draw(|frame| reader.draw(frame, frame.area()))
+            .expect("draw");
+        let text = buffer_lines(&terminal).join("").replace('\u{200b}', "");
+
+        assert!(text.contains("one[1]"), "{text}");
+        assert!(text.contains("[1]: a.md"), "{text}");
+        assert!(!text.contains("one[1]["), "{text}");
+    }
+
+    #[test]
+    fn scrolling_to_a_heading_finds_the_matching_rendered_line() {
+        let source = format!(
+            "# One\n\n{}\n\n## Details\n\n{}\n",
+            long_note(),
+            long_note()
+        );
+        let (_temp, mut reader) = note(&source);
+        reader.resize(40, 10).expect("resize reader");
+        assert!(reader.scroll_to_heading("Details", 0));
+        assert!(reader.scroll() > 0);
+        assert!(
+            reader.content().lines[reader.scroll()]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("Details"))
+        );
     }
 }

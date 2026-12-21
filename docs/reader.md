@@ -8,7 +8,9 @@ Reads a note and renders its markdown into Ratatui text for the embedded reader,
 
 ## What it handles
 
-- Reads a note from disk as UTF-8 and renders it with mdcat's markdown extensions, using the active reader theme's markdown and syntax colors. With the default `Theme`, the markdown colors equal mdcat's `Theme::dark()` and code blocks keep mdcat's built-in syntax highlighter.
+- Reads a note from disk as UTF-8 and renders it with mdcat's markdown extensions, using the active reader theme's markdown and syntax colors. Wikilinks are parsed according to the `wikilinks` switch.
+- Link-aware rendering: `links::render_links` supplies each link's display, marker (`↗` external, `↴` same-note anchor), footer target, and one-based number. Before mdcat runs, the note text is rewritten in memory so link labels and `[N]` are visible; the note file is untouched. `finish_content` removes mdcat's own reference rows/inline numbers (including the numbers mdcat adds for images) and appends the note footer `[N]: target`. On the image-overlay widget path, labels are emitted as plain text and the footer is appended to the render source so mdcat's widget carries them; loaded image overlays remove their own reference rows.
+- Heading scrolling for link targets: `scroll_to_heading(text, occurrence)` finds the matching rendered line, and `scroll_to(scroll)` restores a saved history position. With the default `Theme`, the markdown colors equal mdcat's `Theme::dark()` and code blocks keep mdcat's built-in syntax highlighter.
 - Wraps rendered markdown to a caller-supplied column width and resolves relative links against the note's directory.
 - Stores the rendered `Text` plus the note source, column width, viewport height, and scroll offset.
 - Scrolling by lines and pages, jumping to the top or bottom, and clamping at both ends.
@@ -19,12 +21,12 @@ Reads a note and renders its markdown into Ratatui text for the embedded reader,
 - Block images as terminal graphics when opened with a Kitty image picker (`open` takes `Option<ImagePicker>`): image targets are resolved against the note's base URL and prefetched on the `ImageStore` worker, then decoded by mdcat into overlays drawn by `MdcatWidgetState`. Targets within the viewport and one page beyond are queued before the rest of the note, so offscreen images do not compete with visible ones. SVG images are rasterized to PNG by the store, so they render the same as raster images. Missing or unloadable images fall back to their alt text.
 - Cache-first drawing: the renderer reads images through `ImageStore`, which only returns cached bytes or `WouldBlock`, so a draw never reads a file or the network. Uncached images keep their alt text on the first frame.
 - `refresh_images`: after background loads finish, Kitty's render cache is cleared so the next draw rebuilds the overlays; in Zellij painter mode the note is rendered again and the painter reflowed, which reuses already transmitted variants and restores the first visible text line.
-- Scroll offsets measured against the image-adjusted line count while a picker is set, so tall images scroll fully into view. The count is established by the first draw, which builds the live widget cache; until then offsets use the text line count, so opening, resizing, and reloading stay at a single render.
+- Scroll offsets measured against the image-adjusted line count while overlays are active, so tall images scroll fully into view. The count is established by the first draw, which builds the live widget cache; until then offsets use the text line count, so opening, resizing, and reloading stay at a single render. `has_images()` reports whether the image-overlay widget path is active (a picker is set *and* the note has image/math overlays); a picker with a text-only note keeps the finished text path so link styling is preserved.
 - Making duplicate image alt texts distinct with invisible zero-width prefixes before rendering. mdcat locates an image's fallback line by its alt text, so without this a failed image can make a later image render in the wrong place.
 - Reloading also prefetches the new source's images, so a newly referenced image appears once the worker finishes.
 - Read errors that include the note path, and render errors that report the renderer failure.
 
-Links render as visible references (for example `text[1]` plus a reference list), because Ratatui text spans cannot carry hyperlink targets. Images render as alt text when no image picker is available.
+Links render as numbered labels (for example `text[1]`, an external `↗` marker, or a same-note-anchor `↴`) followed by a note footer of `[N]: target` rows. Images render as alt text when no image picker is available; their mdcat reference numbers are removed so only followable Tier 0 links are numbered.
 
 ## What it does not handle
 
@@ -39,7 +41,8 @@ Links render as visible references (for example `text[1]` plus a reference list)
 ## Dependencies
 
 - `pulldown-cmark-mdcat` with the `ratatui` feature — markdown parsing, terminal rendering, Ratatui `Text` conversion, and the image-aware `MdcatWidget`.
-- `pulldown-cmark` — locating image tokens so each alt text can be given a unique invisible prefix.
+- `pulldown-cmark` — locating image tokens so each alt text can be given a unique invisible prefix, and detecting image/math overlay assets.
+- `crate::links` — Tier 0 link extraction, render labels, footer text, and heading slugs.
 - `crate::images` — process-wide image cache, background prefetch, and the cache-first resource handler.
 - `crate::zellij_images` — placeholder-free image painting for the Zellij reader mode.
 - `crate::ui::theme` — the UI `Theme` and the prebuilt `ReaderRenderTheme` (`mdcat` theme plus optional `syntect` theme).
@@ -59,7 +62,9 @@ impl Reader {
     pub fn open(path: &Path, width: u16, viewport: usize, picker: Option<ImagePicker>, images: ImageStore) -> Result<Self, ReaderError>;
     pub fn open_zellij(path: &Path, width: u16, viewport: usize, cell: (u16, u16), images: ImageStore) -> Result<Self, ReaderError>;
     pub fn open_with_theme(path: &Path, width: u16, viewport: usize, picker: Option<ImagePicker>, images: ImageStore, theme: &Theme) -> Result<Self, ReaderError>;
+    pub fn open_with_theme_and_wikilinks(path: &Path, width: u16, viewport: usize, picker: Option<ImagePicker>, images: ImageStore, theme: &Theme, wikilinks: bool) -> Result<Self, ReaderError>;
     pub fn open_zellij_with_theme(path: &Path, width: u16, viewport: usize, cell: (u16, u16), images: ImageStore, theme: &Theme) -> Result<Self, ReaderError>;
+    pub fn open_zellij_with_theme_and_wikilinks(path: &Path, width: u16, viewport: usize, cell: (u16, u16), images: ImageStore, theme: &Theme, wikilinks: bool) -> Result<Self, ReaderError>;
     pub fn path(&self) -> &Path;
     pub fn content(&self) -> &Text<'static>;
     pub fn has_images(&self) -> bool;
@@ -75,6 +80,8 @@ impl Reader {
     pub fn page_by(&mut self, pages: isize);
     pub fn top(&mut self);
     pub fn bottom(&mut self);
+    pub fn scroll_to(&mut self, scroll: usize);
+    pub fn scroll_to_heading(&mut self, heading: &str, occurrence: usize) -> bool;
 }
 
 pub use pulldown_cmark_mdcat::ratatui::{ImageCapability, ImagePicker, ImageProtocol, detect_image_picker};

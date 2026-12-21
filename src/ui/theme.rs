@@ -244,6 +244,8 @@ pub struct ReaderRenderTheme {
     pub mdcat: MdcatTheme,
     /// Code-block syntax colors; `None` keeps mdcat's default highlighter.
     pub syntax: Option<SyntectTheme>,
+    /// Ratatui style for link labels and footer reference rows.
+    pub link_style: Style,
 }
 
 impl Theme {
@@ -424,6 +426,7 @@ impl Theme {
         ReaderRenderTheme {
             mdcat,
             syntax: self.syntax.as_ref().map(syntect_theme),
+            link_style: Style::default().fg(reader.link),
         }
     }
 }
