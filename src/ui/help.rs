@@ -50,6 +50,7 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         line("d", "trash", theme),
         line("a / A", "new note / folder", theme),
         line("R", "rename", theme),
+        line("t", "history", theme),
         line("esc", "clear selection", theme),
         line("?", "close help", theme),
         line("q", "quit", theme),

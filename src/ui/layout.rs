@@ -19,6 +19,15 @@ pub struct FooterAreas {
     pub help: Rect,
 }
 
+/// The horizontal regions of the history screen: header, body, rule, and help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryAreas {
+    pub header: Rect,
+    pub body: Rect,
+    pub rule: Rect,
+    pub help: Rect,
+}
+
 /// Split the terminal into header, message, list, footer rule, context, and help.
 pub fn split(area: Rect) -> Areas {
     let [header, message, list, rule, context, help] = Layout::vertical([
@@ -40,6 +49,24 @@ pub fn split(area: Rect) -> Areas {
             context,
             help,
         },
+    }
+}
+
+/// Split the terminal into the history header, body, divider rule, and help.
+pub fn split_history(area: Rect) -> HistoryAreas {
+    let [header, body, rule, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    HistoryAreas {
+        header,
+        body,
+        rule,
+        help,
     }
 }
 
@@ -71,6 +98,22 @@ mod tests {
                 areas.footer.context,
                 areas.footer.help,
             ] {
+                assert!(row.y + row.height <= height);
+            }
+        }
+    }
+
+    #[test]
+    fn history_split_reserves_header_body_and_two_footer_rows() {
+        let areas = split_history(Rect::new(0, 0, 80, 24));
+        assert_eq!(areas.header, Rect::new(0, 0, 80, 1));
+        assert_eq!(areas.body, Rect::new(0, 1, 80, 21));
+        assert_eq!(areas.rule, Rect::new(0, 22, 80, 1));
+        assert_eq!(areas.help, Rect::new(0, 23, 80, 1));
+
+        for height in 0..8 {
+            let areas = split_history(Rect::new(0, 0, 20, height));
+            for row in [areas.header, areas.body, areas.rule, areas.help] {
                 assert!(row.y + row.height <= height);
             }
         }

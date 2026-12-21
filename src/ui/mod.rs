@@ -5,6 +5,7 @@ pub mod date;
 pub mod footer;
 pub mod header;
 pub mod help;
+pub mod history;
 pub mod layout;
 pub mod prompt;
 pub mod reader;
@@ -23,6 +24,11 @@ use crate::ui::theme::Theme;
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let frame_area = frame.area();
     frame.buffer_mut().set_style(frame_area, app.theme.base());
+
+    if app.history.is_some() {
+        history::draw(frame, app, &app.theme, frame.area());
+        return;
+    }
 
     let link_view = app.reader_link_view();
     let error = app.error.clone().or_else(|| app.watcher_error.clone());

@@ -26,6 +26,7 @@ Renders the browser or the reader from `App` state with ratatui. Every draw is a
 - Width-aware truncation that respects grapheme clusters and wide characters, and home-shortened path display.
 - Color theme: the active `Theme` owned by `App` supplies every shared style token for the browser, reader chrome, help overlay, prompts, and the error row. `Theme::default()` reproduces the built-in UI palette and modifiers; a loaded theme can override any color and, optionally, set the base `background`/`foreground` used to fill the whole frame before drawing. The reader body has its own tokens: `[reader]` colors for markdown elements (defaults match mdcat's dark theme) and an optional `[syntax]` palette that builds a syntect theme for fenced code blocks (when absent, mdcat's default highlighter is kept).
 - Choosing the reader screen whenever `App::reader` is set; otherwise the browser.
+- History screen: a full-screen replacement for the browser showing the loaded commit snapshot with the same full-screen chrome. The header has the brand, `History`, the home-shortened vault path with dimmed parent directories, and a right-aligned cursor position/count (`1 of 12`). The body lists commits newest first on a timeline: each row has a three-cell gutter (cursor rail `▌` when on the cursor row, an accent node `●`, and a spacer), a muted local author date (`YYYY-MM-DD HH:MM`), a dim expansion caret (`▸`/`▾`) when the commit has a body, and a bright subject truncated with `…`. The cursor header row uses the browser-style tinted band from after the rail with cursor foreground and bold text. Expanded body rows continue the gutter with a dim `│` guide and hang under the subject column, wrapped to the remaining width with paragraph and line breaks preserved; blank body lines keep the guide. On narrow terminals the date shortens to `YYYY-MM-DD`, then drops before the subject is truncated, and the timeline gutter hides on very narrow terminals; tiny terminals render without panics. Loading, empty, and error states show centered messages in the body. The footer has only the divider rule and a help row with the history keys. No browser prompts, context line, or overlays are drawn.
 
 ## What it does not handle
 
@@ -36,6 +37,7 @@ Renders the browser or the reader from `App` state with ratatui. Every draw is a
 
 - `ratatui` — layout, widgets, styles, and the frame.
 - `crate::reader` — rendered markdown and scroll state for the reader screen.
+- `crate::history` — commit dates, subjects, and bodies shown by the history screen.
 - `crate::note_meta` — word count and reading-time labels for the footer.
 - `chrono` — local calendar dates for the date labels.
 - `unicode-width` — display widths for truncation and padding.
@@ -59,6 +61,7 @@ pub mod date;
 pub mod footer;
 pub mod header;
 pub mod help;
+pub mod history;
 pub mod layout;
 pub mod prompt;
 pub mod reader;
@@ -66,8 +69,9 @@ pub mod text;
 pub mod theme;
 ```
 
-- `layout::split(area)` divides the browser frame into `Areas { header, message, list, footer }`, where `footer` is `FooterAreas { rule, context, help }`.
+- `layout::split(area)` divides the browser frame into `Areas { header, message, list, footer }`, where `footer` is `FooterAreas { rule, context, help }`. `layout::split_history(area)` divides the history frame into `HistoryAreas { header, body, rule, help }`.
 - `browser::draw(frame, app, theme, area)`, `header::draw(frame, app, theme, area)`, and `footer::draw(frame, app, theme, footer_areas)` draw the browser with the active `Theme`; `help::draw(frame, theme, area)` draws the overlay.
+- `history::draw(frame, app, theme, area)` draws the full-screen history screen from `App::history`, including its loading, empty, and error states.
 - `reader::draw(frame, reader, theme, error, link_view, area)` draws the reader screen; the reader text, scroll state, and image widget come from `crate::reader::Reader` (mutable for the stateful image widget), `error` is the browser `error` or `watcher_error`, and `link_view: &crate::app::ReaderLinkView` supplies the link help override and chooser overlay.
 - `prompt::draw_prompt(frame, prompt, theme, area)` renders the context-row input; `prompt::draw_confirm(frame, confirm, theme, area)` renders the trash question.
 - `date::label(modified)` formats a `SystemTime` against the current local time; `date::label_at(modified, now)` accepts an explicit local `now` for tests.
