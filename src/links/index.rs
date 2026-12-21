@@ -106,38 +106,77 @@ impl NoteIndex {
     /// Update the index after one reported path changed.
     ///
     /// A markdown file whose size and modification time still match its entry
-    /// is left alone; another markdown file is re-extracted. Anything else
-    /// (a directory, a deletion, or a non-markdown path) triggers a fast-path
-    /// [`Self::rescan`], which also handles renames and removed subtrees.
+    /// is left alone; another markdown file is re-extracted. Non-markdown
+    /// files are ignored. A directory, a removed markdown path, or a removed
+    /// path that held indexed notes triggers a fast-path [`Self::rescan`],
+    /// which also handles renames and removed subtrees.
     pub fn refresh_path(&mut self, path: &Path) {
-        let Some(relative) = self.key_for(path) else {
-            return;
-        };
-        let absolute = self.absolute_path(path);
-        match fs::metadata(&absolute) {
-            Ok(metadata) if metadata.is_file() && is_markdown(&relative) => {
-                let modified = metadata.modified().ok();
-                let size = metadata.len();
-                let unchanged = self
-                    .notes
-                    .get(&relative)
-                    .is_some_and(|note| note.size == size && note.modified == modified);
-                if !unchanged {
-                    self.clear_diagnostics(&absolute);
-                    self.index_file(&absolute, relative, size, modified);
-                }
-            }
-            _ => self.rescan(),
+        if self.needs_rescan(path) {
+            self.rescan();
+        } else {
+            self.refresh_file(path);
         }
     }
 
     /// Apply a coalesced batch of watcher-reported paths.
     ///
-    /// Paths are refreshed in order; duplicates are harmless because a second
-    /// look at an untouched file is skipped by [`Self::refresh_path`].
+    /// Non-markdown files are ignored. When any path needs a fast-path rescan
+    /// (a directory or removed path that can affect notes), one rescan handles
+    /// the whole batch; otherwise each reported markdown file is checked in
+    /// order. Duplicates are harmless because a second look at an untouched
+    /// file finds unchanged metadata.
     pub fn refresh_paths(&mut self, paths: &[PathBuf]) {
+        if paths.iter().any(|path| self.needs_rescan(path)) {
+            self.rescan();
+            return;
+        }
         for path in paths {
-            self.refresh_path(path);
+            self.refresh_file(path);
+        }
+    }
+
+    /// Whether reconciling `path` requires a full fast-path rescan.
+    ///
+    /// Existing directories may contain added or removed notes. A missing path
+    /// matters only when it is a markdown path or an ancestor of indexed notes;
+    /// a removed non-markdown file cannot change the index.
+    fn needs_rescan(&self, path: &Path) -> bool {
+        let Some(relative) = self.key_for(path) else {
+            return false;
+        };
+        let absolute = self.absolute_path(path);
+        match fs::metadata(&absolute) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(_) => {
+                is_markdown(&relative) || self.notes.keys().any(|key| key.starts_with(&relative))
+            }
+        }
+    }
+
+    /// Re-extract `path` when it is a markdown file whose stamp changed.
+    fn refresh_file(&mut self, path: &Path) {
+        let Some(relative) = self.key_for(path) else {
+            return;
+        };
+        if !is_markdown(&relative) {
+            return;
+        }
+        let absolute = self.absolute_path(path);
+        let Ok(metadata) = fs::metadata(&absolute) else {
+            return;
+        };
+        if !metadata.is_file() {
+            return;
+        }
+        let modified = metadata.modified().ok();
+        let size = metadata.len();
+        let unchanged = self
+            .notes
+            .get(&relative)
+            .is_some_and(|note| note.size == size && note.modified == modified);
+        if !unchanged {
+            self.clear_diagnostics(&absolute);
+            self.index_file(&absolute, relative, size, modified);
         }
     }
 
@@ -486,6 +525,71 @@ mod tests {
         assert_eq!(
             index.resolve(Path::new("index.md"), 0).map(|r| r.target),
             Some("Old title".to_owned())
+        );
+    }
+
+    #[test]
+    fn non_markdown_file_changes_do_not_rescan() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        write(&root.join("index.md"), "# Index\n\n[one](a.md)\n");
+        write(&root.join("image.png"), "old");
+        let mut index = NoteIndex::scan(root, true);
+
+        // An out-of-band change a full rescan would pick up.
+        write(&root.join("index.md"), "# Index\n\n[two](b.md)\n");
+        let image = root.join("image.png");
+        write(&image, "new content");
+        index.refresh_path(&image);
+        assert_eq!(
+            index.outlinks(Path::new("index.md")).unwrap()[0].target,
+            "a.md"
+        );
+
+        std::fs::remove_file(&image).expect("remove image");
+        index.refresh_paths(&[image]);
+        assert_eq!(
+            index.outlinks(Path::new("index.md")).unwrap()[0].target,
+            "a.md"
+        );
+    }
+
+    #[test]
+    fn directory_changes_still_rescan_for_new_notes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        write(&root.join("index.md"), "# Index\n\n[one](a.md)\n");
+        let mut index = NoteIndex::scan(root, true);
+
+        write(&root.join("sub/Added.md"), "# Added\n");
+        index.refresh_path(&root.join("sub"));
+
+        assert!(index.note(Path::new("sub/Added.md")).is_some());
+    }
+
+    #[test]
+    fn a_batch_refreshes_reported_markdown_and_ignores_other_paths() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        write(&root.join("note.md"), "# Note\n\n[one](a.md)\n");
+        write(&root.join("other.md"), "[one](a.md)\n");
+        write(&root.join("image.png"), "old");
+        let mut index = NoteIndex::scan(root, true);
+
+        write(&root.join("note.md"), "# Note\n\n[two](b.md)\n");
+        // Unreported markdown change: a rescan would pick it up, so it must
+        // stay stale when the batch only refreshes a reported file.
+        write(&root.join("other.md"), "[two](b.md)\n");
+        std::fs::remove_file(root.join("image.png")).expect("remove image");
+        index.refresh_paths(&[root.join("image.png"), root.join("note.md")]);
+
+        assert_eq!(
+            index.outlinks(Path::new("note.md")).unwrap()[0].target,
+            "b.md"
+        );
+        assert_eq!(
+            index.outlinks(Path::new("other.md")).unwrap()[0].target,
+            "a.md"
         );
     }
 
