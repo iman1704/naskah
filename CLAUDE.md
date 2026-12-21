@@ -8,6 +8,7 @@ Important notes
 - Use best practices for the chosen language and libraries as well as general development workflows
 - Always ask questions for clarifications and to choose between ideas before making changes
 - Never make assumptions
+- Do not add `Co-Authored-By` lines or any Claude Code attribution to commits or pull requests
 
 Development workflow
 - Write code -> run the relevant test module(s) (`cargo test <module>` for unit tests in a file, `cargo test --test <name>` for an integration test in `tests/<name>.rs`) -> iterate.
