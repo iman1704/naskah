@@ -85,8 +85,9 @@ Single crate with a thin binary and a library surface for tests. `app` owns UI s
 - `src/lib.rs`: exposes the modules so integration tests can exercise the app without launching a terminal.
 - `src/config.rs`: loads `~/.config/naskah/naskah.toml` (honours `XDG_CONFIG_HOME`) and defaults.
 - `src/browser.rs`: lists directories and `*.md` files only, sorting, note metadata.
+- `src/history.rs`: read-only local `git log` loader for the history view.
 - `src/files/`: name validation, create, rename, copy, cut/move, move-to-trash (`trash.rs`).
 - `src/editor.rs`: builds the external editor command and suspends/resumes the terminal around it.
 - `src/watch.rs`: folder watcher and event filtering.
-- `src/app/`: `App` state and the `Msg`/`Effect` state machine — update routing, selection, clipboard, prompts, refresh reconciliation.
-- `src/ui/`: ratatui rendering — layout, browser list, help overlay, prompt and confirmation, text truncation, theme tokens.
+- `src/app/`: `App` state and the `Msg`/`Effect` state machine — update routing, selection, clipboard, prompts, refresh reconciliation, history view state and line layout.
+- `src/ui/`: ratatui rendering — layout, browser list, history screen, help overlay, prompt and confirmation, text truncation, theme tokens.
