@@ -55,10 +55,21 @@ impl App {
                 self.refresh_failed(error);
                 Vec::new()
             }
+            Msg::HistoryLoaded { commits } => {
+                self.apply_history_loaded(commits);
+                Vec::new()
+            }
+            Msg::HistoryLoadFailed { error } => {
+                self.apply_history_failed(error);
+                Vec::new()
+            }
         }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.history.is_some() {
+            return self.handle_history_key(key);
+        }
         if self.reader.is_some() {
             return self.handle_reader_key(key);
         }
@@ -81,6 +92,10 @@ impl App {
                 self.error = None;
             }
             return Vec::new();
+        }
+
+        if key.code == KeyCode::Char('t') {
+            return self.open_history();
         }
 
         self.status = None;
@@ -206,7 +221,8 @@ impl App {
 
     /// Reader keys: movement scrolls the rendered note; `e` edits the note and
     /// returns to the reader; `q`/`h`/`esc` return to the browser with the
-    /// cursor unchanged. Ctrl-C still quits. A shown `error` clears on the
+    /// cursor unchanged. `t` is intentionally not handled here; history opens
+    /// only from the browser. Ctrl-C still quits. A shown `error` clears on the
     /// next non-quit key so the help row returns; `watcher_error` stays until
     /// the next successful refresh.
     fn handle_reader_key(&mut self, key: KeyEvent) -> Vec<Effect> {

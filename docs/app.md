@@ -1,6 +1,6 @@
 # `app`
 
-Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`, `src/app/links.rs`
+Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`, `src/app/links.rs`, `src/app/history.rs`
 
 ## Purpose
 
@@ -16,6 +16,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - Reader editing: `e` in the reader emits `Effect::OpenEditor` for the open note; the event loop refreshes the listing and calls `apply_editor_exit`, which force-reindexes the edited file with `NoteIndex::reindex_file` (without waiting for the watcher) and re-renders the reader if it still shows that note. The watcher batch from the same save finds the index and reader stamps already current, so it does not re-parse or re-render the note.
 - Image completions: `refresh_reader_images` asks the open reader to re-render after background loads. The event loop drains a batch of completions and calls it once, then redraws; a render failure closes the reader and reports in the browser message row.
 - Read or render failures stay in the browser and appear in the message row. Ctrl-C still quits while the reader is open.
+- History view: `t` while browsing opens a full-screen, read-only commit history for the vault root and emits `Effect::LoadHistory`. The history state is `Loading`, `Ready(Vec<Commit>)`, `Empty`, or `Error(String)`; `Msg::HistoryLoaded` and `Msg::HistoryLoadFailed` fill it. `j`/`k`/arrows move by commit, `PageDown`/`PageUp` move through rendered lines, `g`/`Home` and `G`/`End` jump to newest/oldest, `Enter`/`Space` toggle the cursor commit, `Right`/`l` expand and `Left`/`h` collapse, `t`/`Esc`/`q` close, and Ctrl-C quits. Expansion only applies to commits with a body; each commit expands independently. Scrolling is tracked in rendered lines (wrapped bodies and blank lines included), and movement, paging, expansion, collapse, and resize keep the cursor commit visible. Reopening starts a fresh load with every row collapsed. While history is open, all other browser keys do nothing and the browser state is preserved untouched so closing restores it exactly. History is not opened from the reader.
 - Multi-selection: `Space` toggles the cursor entry; `v` starts a Vim-style range at the cursor that `j`/`k` extend, and a second `v` commits the range. `Space` is ignored while a visual range is active.
 - The internal clipboard: `y` copies and `x` cuts the effective selection, which falls back to the cursor entry when nothing is selected. The clipboard survives navigation; `y`/`x` leave the selection intact until paste or `esc`.
 - Copy/cut status messages (`copied <name>`, `cut <name>`, `<n> items`) and the `nothing selected` status for an empty listing.
@@ -41,6 +42,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 
 - Reading directories. The event loop executes effects with `browser::list`.
 - Reading or rendering note bodies for the reader. That belongs to `src/reader`; note metadata reading lives behind `src/note_meta`'s cache.
+- Running git and parsing commit history. That belongs to `src/history`; the app only holds the loaded commits and view state.
 - Drawing either screen. That belongs to `src/ui`.
 - Running the external editor/opener or watching directories. The event loop owns the `watch` watcher, suspends the terminal around `editor::run`, and runs the configured link opener; the app only emits effects and reconciles results.
 - Startup errors. The binary reports those to stderr.
@@ -52,6 +54,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - `crate::browser` — `Entry` and `BrowserError`.
 - `crate::note_meta` — the parsed note metadata cache.
 - `crate::files` — synchronous create, rename, copy, move, and trash.
+- `crate::history` — commit data loaded by the event loop for the history view.
 - `crate::images` — the process-wide image store shared with the reader.
 - `crate::links` — the in-memory note/link index, resolver, follow actions, and unresolved-note creation.
 - `crate::reader` — reading, rendering, and scrolling the open note.
@@ -61,12 +64,39 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 
 ```rust
 pub const CHROME_ROWS: u16 = 5;
+pub const HISTORY_CHROME_ROWS: u16 = 3;
+pub const TIMELINE_WIDTH: usize = 3;
 
 pub fn reading_width(width: u16) -> u16;
 pub fn reading_height(height: u16) -> usize;
 
 pub enum Section { Folders, Notes }
 pub enum ListRow { Section(Section), Gap, Entry(usize) }
+
+pub enum DateMode { Full, Short, None }
+impl DateMode {
+    pub fn for_width(width: u16) -> Self;
+    pub fn format(self) -> Option<&'static str>;
+    pub fn width(self) -> usize;
+}
+
+pub fn timeline_visible(width: u16) -> bool;
+pub fn subject_column(width: u16) -> usize;
+
+pub enum HistoryState { Loading, Ready(Vec<Commit>), Empty, Error(String) }
+pub enum HistoryLine {
+    Header { commit: usize },
+    Body { commit: usize, text: String },
+}
+
+pub struct HistoryView {
+    pub state: HistoryState,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub viewport: usize,
+    pub width: u16,
+    pub expanded: HashSet<usize>,
+}
 
 pub struct App {
     pub root: PathBuf,
@@ -79,6 +109,7 @@ pub struct App {
     pub terminal_width: u16,
     pub terminal_height: u16,
     pub reader: Option<Reader>,
+    pub history: Option<HistoryView>,
     pub index: NoteIndex,
     pub wikilinks: bool,
     pub reader_history: Vec<ReaderPosition>,
@@ -179,6 +210,8 @@ pub enum Msg {
     VaultChanged { paths: Vec<PathBuf>, rescan: bool },
     RefreshLoaded { dir: PathBuf, entries: Vec<Entry> },
     RefreshFailed { error: String },
+    HistoryLoaded { commits: Vec<Commit> },
+    HistoryLoadFailed { error: String },
 }
 
 pub enum Effect {
@@ -186,6 +219,26 @@ pub enum Effect {
     RefreshDirectory { dir: PathBuf },
     OpenEditor { path: PathBuf },
     OpenExternal { url: String },
+    LoadHistory { path: PathBuf },
+}
+
+impl HistoryView {
+    pub fn new(width: u16, height: u16) -> Self;
+    pub fn resize(&mut self, width: u16, height: u16);
+    pub fn set_loaded(&mut self, commits: Vec<Commit>);
+    pub fn set_error(&mut self, error: String);
+    pub fn is_loading(&self) -> bool;
+    pub fn position(&self) -> (usize, usize);
+    pub fn cursor_commit(&self) -> Option<&Commit>;
+    pub fn lines(&self) -> Vec<HistoryLine>;
+    pub fn move_cursor_by(&mut self, delta: isize);
+    pub fn page_down(&mut self);
+    pub fn page_up(&mut self);
+    pub fn top(&mut self);
+    pub fn bottom(&mut self);
+    pub fn toggle_cursor(&mut self);
+    pub fn expand_cursor(&mut self);
+    pub fn collapse_cursor(&mut self);
 }
 
 pub struct ReaderPosition { pub path: PathBuf, pub scroll: usize }
@@ -202,6 +255,7 @@ pub struct LinkChooserView { pub title: String, pub choices: Vec<String> }
 - `images` is the process-wide image store (`ImageStore::shared()`), cloned into every opened reader. The event loop drains its completions, calls `refresh_reader_images` once per batch, and redraws.
 - File operations run synchronously inside `update`. `Effect::LoadDirectory` asks the event loop to call `browser::list` and feed the result back as a `Msg`, which clears the selection but keeps the clipboard.
 - `Effect::RefreshDirectory` reconciles instead of resetting: `apply_refresh` preserves the cursor and surviving selections, so external changes never steal the user's place. Reader state is independent and survives listing refreshes.
+- `Effect::LoadHistory { path }` runs the local read-only git log for the vault root and reports back through `HistoryLoaded` or `HistoryLoadFailed`. `HistoryView::lines` lays out one header line per commit plus wrapped body lines for expanded commits; `scroll` indexes that rendered line list and `width` drives wrapping. `subject_column(width)` is the shared subject/body alignment column (timeline gutter, date column, caret, and gaps), `timeline_visible(width)` hides the gutter on very narrow terminals, and `DateMode` selects the full, shortened, or dropped local date column.
 - `Msg::NoteChanged` calls `apply_note_changed`, which reloads the reader through `Reader::reload_if_changed` (skipping a duplicate for an unchanged file stamp) and keeps the scroll ratio; the note's index entry is already refreshed by `Msg::VaultChanged` or `apply_editor_exit`. `Msg::VaultChanged` applies coalesced watcher paths to the index through `apply_vault_changed` and refreshes current-directory entry metadata through `refresh_changed_entries`. `Effect::OpenEditor` refreshes the listing, force-reindexes the edited file, and then reloads the open note if it is still the reader target.
 
 ## Example

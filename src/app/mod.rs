@@ -1,6 +1,7 @@
 //! Application state and the `Msg`/`Effect` update loop.
 
 pub mod clipboard;
+mod history;
 mod links;
 pub mod message;
 mod prompt;
@@ -21,6 +22,10 @@ use crate::ui::theme::Theme;
 use crate::zellij_images::DEFAULT_CELL;
 
 pub use clipboard::Clipboard;
+pub use history::{
+    DateMode, HISTORY_CHROME_ROWS, HistoryLine, HistoryState, HistoryView, TIMELINE_WIDTH,
+    subject_column, timeline_visible,
+};
 pub use links::{LinkChooser, LinkChooserView, PendingLinkCreate, ReaderLinkView, ReaderPosition};
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
@@ -76,6 +81,8 @@ pub struct App {
     pub terminal_height: u16,
     /// The note open in the reader, or `None` while browsing.
     pub reader: Option<Reader>,
+    /// The full-screen commit history view, when open.
+    pub history: Option<HistoryView>,
     /// In-memory link index for the vault root.
     pub index: NoteIndex,
     /// Whether `[[wikilinks]]` are indexed and rendered.
@@ -147,6 +154,7 @@ impl App {
             terminal_width: 80,
             terminal_height: 24,
             reader: None,
+            history: None,
             index,
             wikilinks: true,
             reader_history: Vec::new(),
@@ -184,6 +192,9 @@ impl App {
         self.terminal_width = width;
         self.terminal_height = height;
         self.viewport = height.saturating_sub(CHROME_ROWS) as usize;
+        if let Some(history) = self.history.as_mut() {
+            history.resize(width, height);
+        }
         self.ensure_cursor_visible();
 
         let resized = self

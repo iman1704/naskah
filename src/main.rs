@@ -13,7 +13,7 @@ use naskah::error::Error;
 use naskah::reader::{ImageCapability, ImagePicker, ImageProtocol, detect_image_picker};
 use naskah::watch::{FolderWatcher, WatchMessage};
 use naskah::zellij_images::{self, DEFAULT_CELL};
-use naskah::{browser, config, editor, svg, ui};
+use naskah::{browser, config, editor, history, svg, ui};
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -293,6 +293,22 @@ fn apply_effects(
             }
             Effect::OpenExternal { url } => {
                 open_external_link(app, link_opener, &url);
+            }
+            Effect::LoadHistory { path } => {
+                if app
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.is_loading())
+                {
+                    terminal.draw(|frame| ui::draw(frame, app))?;
+                }
+                let message = match history::load(&path) {
+                    Ok(commits) => Msg::HistoryLoaded { commits },
+                    Err(error) => Msg::HistoryLoadFailed {
+                        error: error.to_string(),
+                    },
+                };
+                let _ = app.update(message);
             }
         }
     }

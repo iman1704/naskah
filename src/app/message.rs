@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crossterm::event::KeyEvent;
 
 use crate::browser::{BrowserError, Entry};
+use crate::history::Commit;
 
 /// Input or filesystem result delivered to [`crate::app::App::update`].
 #[derive(Debug)]
@@ -32,6 +33,10 @@ pub enum Msg {
     RefreshLoaded { dir: PathBuf, entries: Vec<Entry> },
     /// A refresh (or the watcher itself) failed; the listing is unchanged.
     RefreshFailed { error: String },
+    /// A history load requested by an effect completed.
+    HistoryLoaded { commits: Vec<Commit> },
+    /// A history load failed.
+    HistoryLoadFailed { error: String },
 }
 
 /// Work the event loop must perform outside the app state.
@@ -52,4 +57,7 @@ pub enum Effect {
     OpenEditor { path: PathBuf },
     /// Open an external URL with the configured link opener.
     OpenExternal { url: String },
+    /// Load commits touching `path` from the local git log and report back
+    /// with [`Msg::HistoryLoaded`] or [`Msg::HistoryLoadFailed`].
+    LoadHistory { path: PathBuf },
 }
