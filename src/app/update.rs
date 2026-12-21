@@ -167,9 +167,6 @@ impl App {
 
     /// Open a note in the reader without touching the navigation history.
     pub(super) fn open_reader_keep_history(&mut self, path: &Path) -> bool {
-        // A metadata fast-path rescan catches changes that happened before
-        // the watcher reported them without reparsing unchanged notes.
-        self.index.rescan();
         let open = if self.zellij_painter {
             Reader::open_zellij_with_theme_and_wikilinks(
                 path,
