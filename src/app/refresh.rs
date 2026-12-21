@@ -81,6 +81,9 @@ impl App {
     /// Re-render the open note after it changed on disk, keeping the
     /// approximate reading position.
     ///
+    /// The link index is refreshed by `VaultChanged` before `NoteChanged` (or
+    /// by [`Self::apply_editor_exit`]), so this only reloads the reader, and
+    /// skips the reload when the file stamp matches what was already loaded.
     /// Reports for another path are stale (the reader moved on while the event
     /// was in flight) and ignored. A successful reload leaves status and error
     /// state alone so an editor message survives. When the note can no longer
@@ -94,9 +97,11 @@ impl App {
         {
             return;
         }
-        self.index.refresh_path(path);
         let error = match self.reader.as_mut() {
-            Some(reader) => reader.reload().err().map(|error| error.to_string()),
+            Some(reader) => reader
+                .reload_if_changed()
+                .err()
+                .map(|error| error.to_string()),
             None => None,
         };
         if let Some(error) = error {
