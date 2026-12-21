@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "A TUI markdown note browser"
 license = "MIT"
 repository = "https://github.com/iman1704/naskah"
-homepage = "https://github.com/iman1704/naskah"
 
 [dependencies]
 anstyle = "1"
