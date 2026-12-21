@@ -25,6 +25,7 @@ notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false }
 pulldown-cmark-mdcat = { version = "2.21", default-features = false, features = ["ratatui"] }
 resvg = { version = "0.43", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 ureq = "3.5.1"
