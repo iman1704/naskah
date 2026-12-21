@@ -110,6 +110,38 @@ impl App {
             self.error = Some(error);
         }
     }
+
+    /// Refresh browser display state for changed notes in the current listing.
+    ///
+    /// Content-only saves do not change the directory listing, so the watcher
+    /// reports them only through the vault batch. Updating the entry's
+    /// modification time and invalidating cached metadata keeps dates,
+    /// descriptions, and word counts live while browsing. Reports for other
+    /// directories and removed entries are ignored; structural changes are
+    /// reconciled by the listing refresh.
+    pub fn refresh_changed_entries(&mut self, paths: &[PathBuf]) {
+        let mut touched = false;
+        for path in paths {
+            if path.parent() != Some(self.notes_dir.as_path()) {
+                continue;
+            }
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| !entry.is_dir && &entry.path == path)
+            else {
+                continue;
+            };
+            if let Ok(metadata) = std::fs::metadata(path) {
+                self.entries[index].modified = metadata.modified().ok();
+            }
+            self.note_meta.invalidate(path);
+            touched = true;
+        }
+        if touched {
+            self.load_visible_note_meta();
+        }
+    }
 }
 
 /// Whether two listings hold the same entries in the same order. Modification
@@ -354,6 +386,60 @@ mod tests {
             "a.md",
             "an unreported file is not re-extracted"
         );
+    }
+
+    #[test]
+    fn vault_changed_refreshes_entry_metadata_and_date_for_direct_notes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let path = root.join("note.md");
+        std::fs::write(&path, "---\ndescription: First\n---\n\none two\n").expect("write");
+        let entries = crate::browser::list(root).expect("list");
+        let mut app = App::new(root.to_path_buf(), entries);
+        app.resize(80, 24);
+        assert_eq!(
+            app.note_meta
+                .cached(&path)
+                .and_then(|meta| meta.description.as_deref()),
+            Some("First")
+        );
+        let old_modified = app.entries[0].modified;
+        let before = std::fs::metadata(&path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+
+        std::fs::write(
+            &path,
+            "---\ndescription: Second\n---\n\nthree four five six\n",
+        )
+        .expect("rewrite");
+        if let Some(before) = before {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open note");
+            file.set_modified(before + std::time::Duration::from_secs(2))
+                .expect("set mtime");
+        }
+        app.update(crate::app::Msg::VaultChanged {
+            paths: vec![path.clone()],
+            rescan: false,
+        });
+
+        assert_eq!(
+            app.note_meta
+                .cached(&path)
+                .and_then(|meta| meta.description.as_deref()),
+            Some("Second")
+        );
+        assert_eq!(app.note_meta.cached(&path).map(|meta| meta.words), Some(4));
+        assert_eq!(
+            app.entries[0].modified,
+            std::fs::metadata(&path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+        );
+        assert_ne!(app.entries[0].modified, old_modified);
     }
 
     #[test]

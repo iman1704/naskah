@@ -44,6 +44,7 @@ impl App {
             }
             Msg::VaultChanged { paths, rescan } => {
                 self.apply_vault_changed(&paths, rescan);
+                self.refresh_changed_entries(&paths);
                 Vec::new()
             }
             Msg::RefreshLoaded { dir, entries } => {

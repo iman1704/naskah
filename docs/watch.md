@@ -46,7 +46,8 @@ the browser listing, the open reader note, and the in-memory link index.
 - Reading directories or reconciling listings. The event loop re-reads with `browser::list` and
   the app reconciles in `src/app/refresh.rs`.
 - Re-extracting notes or resolving links. `Msg::VaultChanged` applies the batch to the
-  `links::NoteIndex` there; the watcher only reports paths.
+  `links::NoteIndex` and refreshes current-directory entry metadata there; the watcher only
+  reports paths.
 - Rendering or error display. Failures surface in the message row through
   `App::watcher_error`.
 - Retrying failed watches. The event loop retries on navigation.
