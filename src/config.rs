@@ -1,6 +1,6 @@
 //! Load Naskah's configuration file, install the example theme template, and
-//! resolve the notes directory, editor command, remote-image switch, and color
-//! theme.
+//! resolve the notes directory, editor command, remote-image switch, link
+//! settings, and color theme.
 
 use std::env;
 use std::fs;
@@ -26,6 +26,13 @@ editor = \"\"
 # Fetch images referenced by http/https URLs. Local images still render.
 fetch_remote_images = true
 
+# Treat [[wikilinks]] as followable links.
+wikilinks = true
+
+# Command used to open external links. Empty uses the platform default
+# (open on macOS, xdg-open elsewhere).
+link_opener = \"\"
+
 # Theme name. Loads themes/<name>/theme.toml next to this file. Empty or
 # \"default\" uses the built-in palette.
 theme = \"\"
@@ -39,6 +46,9 @@ struct RawConfig {
     editor: String,
     #[serde(default = "default_true")]
     fetch_remote_images: bool,
+    #[serde(default = "default_true")]
+    wikilinks: bool,
+    link_opener: String,
     theme: String,
 }
 
@@ -48,6 +58,8 @@ impl Default for RawConfig {
             notes_dir: String::new(),
             editor: String::new(),
             fetch_remote_images: true,
+            wikilinks: true,
+            link_opener: String::new(),
             theme: String::new(),
         }
     }
@@ -66,6 +78,11 @@ pub struct Config {
     pub editor: Option<String>,
     /// Whether images referenced by `http`/`https` URLs may be fetched.
     pub fetch_remote_images: bool,
+    /// Whether `[[wikilinks]]` are indexed and followed as links.
+    pub wikilinks: bool,
+    /// Configured command for opening external links; `None` means the
+    /// platform default (`open` on macOS, `xdg-open` elsewhere).
+    pub link_opener: Option<String>,
     /// Active color theme, loaded once from `themes/<name>/theme.toml`.
     pub theme: Theme,
 }
@@ -100,6 +117,8 @@ impl Config {
             notes_dir,
             editor,
             fetch_remote_images,
+            wikilinks,
+            link_opener,
             theme,
         } = read_or_create(path)?;
 
@@ -117,11 +136,17 @@ impl Config {
                 None
             }
         };
+        let link_opener = {
+            let configured = link_opener.trim();
+            (!configured.is_empty()).then(|| configured.to_owned())
+        };
 
         Ok(Self {
             notes_dir: resolve_notes_dir(notes_dir.trim(), cwd, home)?,
             editor,
             fetch_remote_images,
+            wikilinks,
+            link_opener,
             theme: Theme::load(config_dir, &theme)?,
         })
     }

@@ -20,12 +20,36 @@ fn creates_a_missing_config_with_defaults() {
     assert_eq!(config.notes_dir, cwd);
     assert_eq!(config.editor, None);
     assert!(config.fetch_remote_images);
+    assert!(config.wikilinks);
+    assert_eq!(config.link_opener, None);
 
     let contents = fs::read_to_string(&config_path).expect("read created config");
     assert!(contents.contains("notes_dir = \"\""));
     assert!(contents.contains("editor = \"\""));
     assert!(contents.contains("fetch_remote_images = true"));
+    assert!(contents.contains("wikilinks = true"));
+    assert!(contents.contains("link_opener = \"\""));
     assert!(contents.contains("theme = \"\""));
+}
+
+#[test]
+fn link_settings_have_defaults_and_accept_configured_values() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+
+    write_config(&config_path, "");
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+    assert!(config.wikilinks);
+    assert_eq!(config.link_opener, None);
+
+    write_config(
+        &config_path,
+        "wikilinks = false\nlink_opener = \"  firefox --new-tab  \"\n",
+    );
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+    assert!(!config.wikilinks);
+    assert_eq!(config.link_opener.as_deref(), Some("firefox --new-tab"));
 }
 
 #[test]

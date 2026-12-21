@@ -4,7 +4,7 @@ Source: `src/config.rs`
 
 ## Purpose
 
-Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, whether remote images may be fetched, and the color theme.
+Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, whether remote images may be fetched, link settings, and the color theme.
 
 ## What it handles
 
@@ -16,6 +16,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 - Resolves `notes_dir`: empty means the current working directory, a leading `~` or `~/` expands to `$HOME`, and relative paths are joined to the current working directory so the result is absolute.
 - Resolves `editor`: the trimmed config value wins, then a non-empty `$EDITOR`, otherwise `None`.
 - Reads `fetch_remote_images` (default `true`). When false, the app disables `http`/`https` image fetching; local images still render.
+- Reads `wikilinks` (default `true`) and `link_opener` (default empty). A non-empty `link_opener` is trimmed and stored as the configured external-link command; an empty value becomes `None`, meaning use the platform default (`open` on macOS, `xdg-open` elsewhere). The app uses `wikilinks` for indexing and rendering; the binary splits and runs `link_opener` (via `editor::split`, never a shell) when an external link is followed.
 - Reads `theme` (default empty). An omitted, empty, or `"default"` value selects the built-in `Theme` without reading a file. Any other value resolves to `themes/<name>/theme.toml` beside the config file and is loaded with `Theme::load`; names containing a path separator or `.`/`..` are rejected. The file's `[colors]` table holds UI colors, `[reader]` holds markdown body colors, and the optional `[syntax]` table holds code-block syntax colors. Theme file, TOML, and color errors surface as `ConfigError::Theme(ThemeError)`, whose message names the file.
 - Returns typed `ConfigError` values for unreadable, unwritable, or invalid config files, for theme-loading failures, and for missing HOME when `~` expansion is needed.
 
@@ -23,7 +24,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 
 - No CLI overrides for config values.
 - No check that `notes_dir` exists or is a directory. Listing returns its own error.
-- No parsing or splitting of the editor command. That belongs to `src/editor.rs`.
+- No parsing or splitting of the editor or link-opener commands. Editor splitting belongs to `src/editor.rs`; the binary reuses it for the link opener.
 - No hot reload of the config file or theme while the app runs.
 
 ## Dependencies
@@ -43,6 +44,8 @@ pub struct Config {
     pub notes_dir: PathBuf,
     pub editor: Option<String>,
     pub fetch_remote_images: bool,
+    pub wikilinks: bool,
+    pub link_opener: Option<String>,
     pub theme: Theme,
 }
 
@@ -73,6 +76,7 @@ pub enum ConfigError {
 - `Config.notes_dir` is always absolute.
 - `Config.editor` is `None` when neither the config file nor `$EDITOR` sets an editor.
 - `Config.fetch_remote_images` defaults to `true` when the key is absent.
+- `Config.wikilinks` defaults to `true`; `Config.link_opener` is the trimmed command string or `None` when empty.
 - `Config.theme` is resolved at load time: `Theme::default()` unless `theme` names a valid theme file. An invalid name is `ThemeError::InvalidName`; a missing file, invalid TOML, or invalid color is reported with the theme file path.
 - `load()` reads the process environment. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
 - `load_from()` also installs or refreshes `themes/example/theme.toml` relative to the config file. Failure to create that directory or write the template returns `CreateExampleThemeDir` or `WriteExampleTheme`.
