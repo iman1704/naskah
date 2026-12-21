@@ -9,6 +9,7 @@ pub mod config;
 pub mod editor;
 pub mod error;
 pub mod files;
+pub mod history;
 pub mod images;
 pub mod links;
 pub mod note_meta;
