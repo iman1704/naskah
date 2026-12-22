@@ -178,8 +178,10 @@ fn draw_help(
         Span::styled(" top/bottom", theme.help_text()),
         Span::styled("  e", theme.help_key()),
         Span::styled(" edit", theme.help_text()),
-        Span::styled("  q/h/esc", theme.help_key()),
-        Span::styled(" back", theme.help_text()),
+        Span::styled("  h/l", theme.help_key()),
+        Span::styled(" prev/next", theme.help_text()),
+        Span::styled("  q/esc", theme.help_key()),
+        Span::styled(" browser", theme.help_text()),
         Span::styled("  1-9", theme.help_key()),
         Span::styled(" link", theme.help_text()),
     ]);

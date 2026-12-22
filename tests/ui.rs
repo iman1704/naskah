@@ -296,7 +296,7 @@ fn renders_markdown_in_the_reader_with_header_and_help() {
     assert!(text.contains("example.com"));
     assert!(text.contains("100%"));
     assert!(text.contains("scroll"));
-    assert!(text.contains("back"));
+    assert!(text.contains("prev/next"));
     assert!(!text.contains("NOTES"));
 }
 
@@ -395,7 +395,7 @@ fn reader_with_a_kitty_picker_renders_images_without_panicking() {
             .is_some_and(|reader| reader.has_images())
     );
     assert!(text.contains("100%"));
-    assert!(text.contains("back"));
+    assert!(text.contains("prev/next"));
 }
 
 #[test]
