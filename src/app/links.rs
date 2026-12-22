@@ -249,6 +249,8 @@ impl App {
             if let Some(previous) = previous {
                 self.reader_history.push(previous);
             }
+            // A new link navigation discards where `l` would have gone.
+            self.reader_forward_history.clear();
             if let Some(slug) = anchor_slug {
                 self.scroll_to_current_anchor(slug);
             }
@@ -308,6 +310,7 @@ impl App {
     pub(super) fn close_reader(&mut self) {
         self.reader = None;
         self.reader_history.clear();
+        self.reader_forward_history.clear();
         self.reset_reader_link_state();
     }
 

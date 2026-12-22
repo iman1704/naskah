@@ -89,6 +89,8 @@ pub struct App {
     pub wikilinks: bool,
     /// Notes visited before the current reader position.
     pub reader_history: Vec<ReaderPosition>,
+    /// Notes visited after the current reader position (the `l` stack).
+    pub reader_forward_history: Vec<ReaderPosition>,
     /// Digits typed in the reader for numbered link navigation.
     pub link_entry: Option<String>,
     /// Ambiguous-link chooser, when open.
@@ -158,6 +160,7 @@ impl App {
             index,
             wikilinks: true,
             reader_history: Vec::new(),
+            reader_forward_history: Vec::new(),
             link_entry: None,
             link_chooser: None,
             link_create: None,

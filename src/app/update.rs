@@ -176,6 +176,7 @@ impl App {
     /// the browser and appear in the message row.
     fn open_reader(&mut self, path: &Path) {
         self.reader_history.clear();
+        self.reader_forward_history.clear();
         self.reset_reader_link_state();
         let _ = self.open_reader_keep_history(path);
     }
