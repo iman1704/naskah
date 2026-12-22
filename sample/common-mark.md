@@ -167,4 +167,3 @@ et dolore magna aliquyam erat, sed diam voluptua. At vero eos et accusam et
 justo duo dolores et ea rebum. <strong>Stet clita kasd gubergren</strong>, no
 sea takimata sanctus est Lorem ipsum dolor sit amet.
 
-[[alerts]]
