@@ -173,8 +173,9 @@ This replaces the earlier vimium-like `f` link mode.
 - `Enter` with no matching number (including `0`) does nothing but report
   `no link N` in the help row and clears the pending number. A valid number
   acts by state: resolved opens the target note in the same reader (pushing the
-  current note plus scroll onto a history stack, `b` or `Backspace` in normal
-  reader mode goes back); same-note anchor scrolls; external opens via the
+  current note plus scroll onto a history stack, `h`/Left or `l`/Right in normal
+  reader mode move back/forward through it, and following a new link clears the
+  forward stack); same-note anchor scrolls; external opens via the
   opener; unresolved offers `create note? (y/N)` and creates with the
   configured template, then opens it; ambiguous opens the chooser (number keys
   select, `Esc` cancels); anchor-missing opens at top with a message.

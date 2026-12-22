@@ -70,7 +70,7 @@ Core keys (`?` shows the full reference in-app):
 - `e` — edit note in external editor
 - `space` / `v` — select one / select range, `esc` — clear selection
 - `a` / `A` — new note / new folder, `R` — rename, `y` / `x` / `p` — copy / cut / paste, `d` — move to trash
-- In the reader, type a link number then `enter` to follow it; `b` / `backspace` go back through reader history
+- In the reader, type a link number then `enter` to follow it; `h`/`l` (or ←/→) move back/forward through reader history, `q`/`esc` return to the browser
 
 ## Features
 
