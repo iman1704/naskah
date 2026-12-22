@@ -18,6 +18,24 @@ fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
     app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
+fn follow_link(app: &mut App, digit: char) {
+    press(app, KeyCode::Char(digit));
+    press(app, KeyCode::Enter);
+}
+
+fn scroll_down(app: &mut App, times: usize) {
+    for _ in 0..times {
+        press(app, KeyCode::Char('j'));
+    }
+}
+
+fn long_body(paragraphs: usize) -> String {
+    (0..paragraphs)
+        .map(|index| format!("Paragraph {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn entry_app(root: &Path, selected: &str) -> App {
     let entries = browser::list(root).expect("list notes");
     let mut app = App::new(root.to_path_buf(), entries);
@@ -351,4 +369,105 @@ fn missing_anchor_notice_is_shown_after_opening_the_target_at_top() {
     assert_eq!(app.reader.as_ref().expect("reader").scroll(), 0);
     assert_eq!(app.link_notice.as_deref(), Some("heading not found"));
     assert_eq!(app.reader_history.len(), 1);
+}
+
+#[test]
+fn back_then_forward_restores_notes_and_scroll_positions() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let body = long_body(30);
+    write(
+        temp.path(),
+        "index.md",
+        &format!("# Home\n\n[Target](target.md)\n\n{body}\n"),
+    );
+    write(temp.path(), "target.md", &format!("# Target\n\n{body}\n"));
+    let mut app = entry_app(temp.path(), "index.md");
+
+    scroll_down(&mut app, 3);
+    assert_eq!(app.reader.as_ref().expect("reader").scroll(), 3);
+    follow_link(&mut app, '1');
+    scroll_down(&mut app, 5);
+    assert_eq!(app.reader.as_ref().expect("reader").scroll(), 5);
+
+    press(&mut app, KeyCode::Char('h'));
+    let reader = app.reader.as_ref().expect("reader");
+    assert_eq!(reader.path(), temp.path().join("index.md"));
+    assert_eq!(reader.scroll(), 3);
+    assert_eq!(app.reader_forward_history.len(), 1);
+    assert_eq!(
+        app.reader_forward_history[0].path,
+        temp.path().join("target.md")
+    );
+    assert_eq!(app.reader_forward_history[0].scroll, 5);
+
+    press(&mut app, KeyCode::Char('l'));
+    let reader = app.reader.as_ref().expect("reader");
+    assert_eq!(reader.path(), temp.path().join("target.md"));
+    assert_eq!(reader.scroll(), 5);
+    assert!(app.reader_forward_history.is_empty());
+    assert_eq!(app.reader_history.len(), 1);
+    assert_eq!(app.reader_history[0].path, temp.path().join("index.md"));
+    assert_eq!(app.reader_history[0].scroll, 3);
+
+    // The arrow keys are the same prev/next pair.
+    press(&mut app, KeyCode::Left);
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("index.md")
+    );
+    press(&mut app, KeyCode::Right);
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("target.md")
+    );
+}
+
+#[test]
+fn following_a_new_link_after_going_back_truncates_forward() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    write(
+        temp.path(),
+        "index.md",
+        "# Home\n\n[Target](target.md)\n[Other](other.md)\n",
+    );
+    write(temp.path(), "target.md", "# Target\n");
+    write(temp.path(), "other.md", "# Other\n");
+    let mut app = entry_app(temp.path(), "index.md");
+
+    follow_link(&mut app, '1');
+    press(&mut app, KeyCode::Char('h'));
+    assert_eq!(app.reader_forward_history.len(), 1);
+
+    follow_link(&mut app, '2');
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("other.md")
+    );
+    assert!(app.reader_forward_history.is_empty());
+    assert_eq!(app.reader_history.len(), 1);
+    assert_eq!(app.reader_history[0].path, temp.path().join("index.md"));
+
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("other.md"),
+        "next at the newest entry is a no-op"
+    );
+}
+
+#[test]
+fn next_at_the_newest_entry_and_old_back_keys_do_not_navigate() {
+    let (_temp, mut app) = home_vault();
+
+    press(&mut app, KeyCode::Char('l'));
+    assert!(app.reader_history.is_empty());
+    assert!(app.reader_forward_history.is_empty());
+
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        _temp.path().join("index.md"),
+        "b and bare Backspace no longer navigate"
+    );
 }
