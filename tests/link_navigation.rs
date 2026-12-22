@@ -75,27 +75,44 @@ fn number_entry_previews_and_follows_into_reader_history() {
     );
     assert_eq!(app.reader_history.len(), 1);
     assert_eq!(app.reader_history[0].path, temp.path().join("index.md"));
+    assert!(app.reader_forward_history.is_empty());
     assert!(app.link_entry.is_none());
 
-    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('h'));
     assert_eq!(
         app.reader.as_ref().expect("reader").path(),
         temp.path().join("index.md")
     );
     assert!(app.reader_history.is_empty());
+    assert_eq!(app.reader_forward_history.len(), 1);
+    assert_eq!(
+        app.reader_forward_history[0].path,
+        temp.path().join("target.md")
+    );
 
-    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(
+        app.reader.as_ref().expect("reader").path(),
+        temp.path().join("target.md")
+    );
+    assert_eq!(app.reader_history.len(), 1);
+    assert!(app.reader_forward_history.is_empty());
+
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Char('h'));
     assert!(app.reader.is_none());
+    assert!(app.reader_history.is_empty());
+    assert!(app.reader_forward_history.is_empty());
 }
 
 #[test]
-fn backspace_at_the_start_of_history_returns_to_the_browser() {
+fn h_at_the_start_of_history_returns_to_the_browser() {
     let (temp, mut app) = home_vault();
     press(&mut app, KeyCode::Char('q'));
     assert!(app.reader.is_none());
 
     let mut app = entry_app(temp.path(), "index.md");
-    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Char('h'));
     assert!(app.reader.is_none());
 }
 
@@ -127,7 +144,7 @@ fn multi_digit_entry_edits_and_invalid_numbers_report_no_link() {
         temp.path().join("target.md")
     );
 
-    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('h'));
     press(&mut app, KeyCode::Char('0'));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.link_notice.as_deref(), Some("no link 0"));
@@ -165,7 +182,10 @@ fn escape_and_other_keys_cancel_pending_number_entry() {
     press(&mut app, KeyCode::Char('1'));
     press(&mut app, KeyCode::Backspace);
     assert!(app.link_entry.is_none());
+    // Backspace no longer navigates on its own; only `h` does.
     press(&mut app, KeyCode::Backspace);
+    assert!(app.reader.is_some(), "bare Backspace does not navigate");
+    press(&mut app, KeyCode::Char('h'));
     assert!(
         app.reader.is_none(),
         "empty history falls back to the browser"
@@ -253,7 +273,7 @@ fn unresolved_links_confirm_create_a_blank_note_and_open_it() {
     assert_eq!(app.reader.as_ref().expect("reader").path(), missing);
     assert_eq!(app.reader_history.len(), 1);
 
-    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('h'));
     press(&mut app, KeyCode::Char('2'));
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('y'));
@@ -262,7 +282,7 @@ fn unresolved_links_confirm_create_a_blank_note_and_open_it() {
         temp.path().join("New.md")
     );
 
-    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('h'));
     press(&mut app, KeyCode::Char('3'));
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('y'));

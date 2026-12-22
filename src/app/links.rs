@@ -241,10 +241,7 @@ impl App {
             return;
         }
 
-        let previous = self.reader.as_ref().map(|reader| ReaderPosition {
-            path: reader.path().to_path_buf(),
-            scroll: reader.scroll(),
-        });
+        let previous = self.current_position();
         if self.open_reader_keep_history(path) {
             if let Some(previous) = previous {
                 self.reader_history.push(previous);
@@ -290,19 +287,53 @@ impl App {
             .is_some_and(|reader| reader.scroll_to_heading(&text, occurrence))
     }
 
-    /// `b` / Backspace: go back through reader history, or leave the reader.
-    pub(super) fn go_back_from_reader(&mut self) {
+    /// The open reader's current note and scroll position, if one is open.
+    fn current_position(&self) -> Option<ReaderPosition> {
+        self.reader.as_ref().map(|reader| ReaderPosition {
+            path: reader.path().to_path_buf(),
+            scroll: reader.scroll(),
+        })
+    }
+
+    /// `h` / Left: go back through reader history, or leave the reader when
+    /// there is no earlier note. The note left behind becomes the next
+    /// forward (`l`) entry.
+    pub(super) fn go_previous_from_reader(&mut self) {
         let Some(previous) = self.reader_history.pop() else {
             self.close_reader();
             return;
         };
+        let current = self.current_position();
         self.reset_reader_link_state();
         if self.open_reader_keep_history(&previous.path) {
+            if let Some(current) = current {
+                self.reader_forward_history.push(current);
+            }
             if let Some(reader) = self.reader.as_mut() {
                 reader.scroll_to(previous.scroll);
             }
         } else {
             self.reader_history.push(previous);
+        }
+    }
+
+    /// `l` / Right: go forward through reader history. At the newest note
+    /// there is nowhere to go, so this is a no-op.
+    pub(super) fn go_forward_from_reader(&mut self) {
+        let Some(next) = self.reader_forward_history.pop() else {
+            return;
+        };
+        let current = self.current_position();
+        self.reset_reader_link_state();
+        if self.open_reader_keep_history(&next.path) {
+            if let Some(current) = current {
+                self.reader_history.push(current);
+            }
+            if let Some(reader) = self.reader.as_mut() {
+                reader.scroll_to(next.scroll);
+            }
+        } else {
+            self.reader_forward_history.push(next);
         }
     }
 

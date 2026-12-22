@@ -221,11 +221,13 @@ impl App {
     }
 
     /// Reader keys: movement scrolls the rendered note; `e` edits the note and
-    /// returns to the reader; `q`/`h`/`esc` return to the browser with the
-    /// cursor unchanged. `t` is intentionally not handled here; history opens
-    /// only from the browser. Ctrl-C still quits. A shown `error` clears on the
-    /// next non-quit key so the help row returns; `watcher_error` stays until
-    /// the next successful refresh.
+    /// returns to the reader; `h`/`l` and the arrow keys move through reader
+    /// history (previous falls back to the browser at the oldest note);
+    /// `q`/`esc` return to the browser with the cursor unchanged. `t` is
+    /// intentionally not handled here; history opens only from the browser.
+    /// Ctrl-C still quits. A shown `error` clears on the next non-quit key so
+    /// the help row returns; `watcher_error` stays until the next successful
+    /// refresh.
     fn handle_reader_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
@@ -263,15 +265,16 @@ impl App {
             }
         }
 
-        if matches!(
-            key.code,
-            KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Esc | KeyCode::Left
-        ) {
+        if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
             self.close_reader();
             return Vec::new();
         }
-        if matches!(key.code, KeyCode::Char('b') | KeyCode::Backspace) {
-            self.go_back_from_reader();
+        if matches!(key.code, KeyCode::Char('h') | KeyCode::Left) {
+            self.go_previous_from_reader();
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::Char('l') | KeyCode::Right) {
+            self.go_forward_from_reader();
             return Vec::new();
         }
 
