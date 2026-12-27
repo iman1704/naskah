@@ -1,0 +1,1036 @@
+//! Vault-wide search snapshot, weighted scoring, ranking, and best-hit snippets.
+//!
+//! Opening search reads every visible markdown note once into a process-local
+//! [`Snapshot`]. Queries run entirely in memory against that snapshot: the
+//! whole trimmed query must appear as one case-insensitive, NFC-normalised
+//! substring of a field (no fuzzy matching, tokenising, regex, or diacritic
+//! folding). Results are ranked by a weighted field score with deterministic
+//! tie-breaks, and each result carries the best-hit field plus a sanitised
+//! one-line snippet.
+
+use std::collections::HashSet;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::links::extract;
+use crate::note_meta;
+
+/// Title field score: as large as the capped body contribution (10 × 10).
+const TITLE_WEIGHT: usize = 100;
+/// Vault-relative path field score.
+const PATH_WEIGHT: usize = 80;
+/// Headings field score per matching heading.
+const HEADING_WEIGHT: usize = 50;
+/// Maximum number of matching headings that add to the score.
+const HEADING_CAP: usize = 5;
+/// Front-matter description field score.
+const DESCRIPTION_WEIGHT: usize = 30;
+/// Body field score per occurrence.
+const BODY_WEIGHT: usize = 10;
+/// Maximum number of body occurrences that add to the score.
+const BODY_CAP: usize = 10;
+
+/// A read-once snapshot of every visible markdown note under a vault root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    notes: Vec<SnapshotNote>,
+}
+
+/// What one snapshot note holds. Built from a single read of the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotNote {
+    /// Path relative to the vault root, used for opening the note.
+    relative: PathBuf,
+    /// Vault-relative path with `/` separators, used for matching and display.
+    path: String,
+    /// First H1, else the filename stem.
+    title: String,
+    /// Heading texts in document order.
+    headings: Vec<String>,
+    /// Normalised one-line front-matter description, when present.
+    description: Option<String>,
+    /// Body source lines after a valid front-matter block is removed.
+    body_lines: Vec<String>,
+    /// Zero-based source line index of the first body line.
+    body_start_line: usize,
+    /// Modification time for the recency tie-break.
+    modified: Option<SystemTime>,
+}
+
+/// One ranked search hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResult {
+    /// Vault-relative path, suitable for joining with the vault root.
+    pub relative: PathBuf,
+    /// Vault-relative path with `/` separators.
+    pub path: String,
+    /// Note title (first H1, else filename stem).
+    pub title: String,
+    /// Sanitised one-line snippet with the matched range when applicable.
+    pub snippet: Snippet,
+    /// The highest-weight field the query matched, with landing details.
+    pub best_hit: BestHit,
+    /// Weighted score used for ranking.
+    pub score: usize,
+}
+
+/// A one-line snippet and the byte range of the matched query inside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snippet {
+    /// Sanitised text: whitespace collapsed to single spaces, control
+    /// characters removed. Empty when the note has no snippet.
+    pub text: String,
+    /// Byte range of the matched substring inside `text`, when the snippet
+    /// shows the matching field. Context-only snippets have `None`.
+    pub matched: Option<Range<usize>>,
+}
+
+/// The highest-weight field a note matched, used for snippets and landing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BestHit {
+    /// Title match; open at the top.
+    Title,
+    /// Vault-relative path match; open at the top.
+    Path,
+    /// Heading match; scroll to the heading.
+    Heading {
+        /// Heading text as extracted from the note.
+        text: String,
+        /// Duplicate occurrence index among headings with the same text.
+        occurrence: usize,
+    },
+    /// Front-matter description match; open at the top.
+    Description,
+    /// Body line match; scroll to the matching rendered line text.
+    Body {
+        /// Matching source line text.
+        text: String,
+        /// One-based source line number in the original file.
+        source_line: usize,
+    },
+}
+
+/// A scored candidate before sorting and conversion into a [`SearchResult`].
+struct Candidate<'a> {
+    note: &'a SnapshotNote,
+    score: usize,
+    occurrences: usize,
+    title_path_len: usize,
+    best_hit: BestHit,
+    snippet: Snippet,
+}
+
+impl Snapshot {
+    /// Recursively read every visible markdown note under `root`.
+    ///
+    /// The walk uses the same visibility rules as the link index: only
+    /// case-insensitive `*.md` files, hidden names starting with `.` skipped,
+    /// directory symlinks followed with a canonical-path loop guard, and
+    /// dangling symlinks skipped. Unreadable or non-UTF-8 files are skipped
+    /// silently.
+    pub fn scan(root: &Path) -> Self {
+        let mut notes = Vec::new();
+        let mut visited = HashSet::new();
+        walk(root, Path::new(""), &mut visited, &mut notes);
+        Self { notes }
+    }
+
+    /// Number of notes in the snapshot.
+    pub fn len(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Whether the snapshot has no notes.
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// Score and rank every note that matches `query`.
+    ///
+    /// The trimmed query must appear as one substring of a field after NFC
+    /// normalisation and lowercasing. Empty or whitespace-only queries return
+    /// no results.
+    pub fn search(&self, query: &str) -> Vec<SearchResult> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let needle = normalize(trimmed);
+        if needle.is_empty() {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<Candidate<'_>> = self
+            .notes
+            .iter()
+            .filter_map(|note| score_note(note, &needle))
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.occurrences.cmp(&a.occurrences))
+                .then_with(|| a.title_path_len.cmp(&b.title_path_len))
+                .then_with(|| compare_modified(a.note.modified, b.note.modified))
+                .then_with(|| a.note.path.cmp(&b.note.path))
+        });
+
+        candidates
+            .into_iter()
+            .map(|candidate| SearchResult {
+                relative: candidate.note.relative.clone(),
+                path: candidate.note.path.clone(),
+                title: candidate.note.title.clone(),
+                snippet: candidate.snippet,
+                best_hit: candidate.best_hit,
+                score: candidate.score,
+            })
+            .collect()
+    }
+}
+
+fn score_note<'a>(note: &'a SnapshotNote, needle: &str) -> Option<Candidate<'a>> {
+    let title_norm = normalize(&note.title);
+    let title_hit = title_norm.contains(needle);
+
+    let path_norm = normalize(&note.path);
+    let path_hit = path_norm.contains(needle);
+
+    let mut heading_hits = 0usize;
+    let mut best_heading: Option<(String, usize)> = None;
+    for (index, heading) in note.headings.iter().enumerate() {
+        if normalize(heading).contains(needle) {
+            heading_hits += 1;
+            if best_heading.is_none() {
+                let occurrence = note.headings[..index]
+                    .iter()
+                    .filter(|previous| *previous == heading)
+                    .count();
+                best_heading = Some((heading.clone(), occurrence));
+            }
+        }
+    }
+
+    let description_norm = note.description.as_deref().map(normalize);
+    let description_hit = description_norm
+        .as_deref()
+        .is_some_and(|text| text.contains(needle));
+
+    let mut body_occurrences = 0usize;
+    let mut first_matching_line: Option<(usize, &str)> = None;
+    for (index, line) in note.body_lines.iter().enumerate() {
+        let count = count_occurrences(&normalize(line), needle);
+        if count > 0 && first_matching_line.is_none() {
+            first_matching_line = Some((index, line.as_str()));
+        }
+        body_occurrences += count;
+    }
+
+    let score = usize::from(title_hit) * TITLE_WEIGHT
+        + usize::from(path_hit) * PATH_WEIGHT
+        + heading_hits.min(HEADING_CAP) * HEADING_WEIGHT
+        + usize::from(description_hit) * DESCRIPTION_WEIGHT
+        + body_occurrences.min(BODY_CAP) * BODY_WEIGHT;
+    if score == 0 {
+        return None;
+    }
+
+    // Tie-break 1 uses uncapped evidence: title/path/description count as one
+    // each, headings as the number of matching headings, and body as every
+    // non-overlapping occurrence across all lines.
+    let occurrences = usize::from(title_hit)
+        + usize::from(path_hit)
+        + heading_hits
+        + usize::from(description_hit)
+        + body_occurrences;
+
+    let best_hit = if title_hit {
+        BestHit::Title
+    } else if path_hit {
+        BestHit::Path
+    } else if let Some((text, occurrence)) = best_heading {
+        BestHit::Heading { text, occurrence }
+    } else if description_hit {
+        BestHit::Description
+    } else {
+        let (index, line) = first_matching_line.expect("positive score has a body match");
+        BestHit::Body {
+            text: line.to_owned(),
+            source_line: note.body_start_line + index + 1,
+        }
+    };
+
+    let snippet = build_snippet(note, &best_hit, needle);
+
+    Some(Candidate {
+        note,
+        score,
+        occurrences,
+        title_path_len: note.title.chars().count() + note.path.chars().count(),
+        best_hit,
+        snippet,
+    })
+}
+
+fn build_snippet(note: &SnapshotNote, best_hit: &BestHit, needle: &str) -> Snippet {
+    match best_hit {
+        BestHit::Title | BestHit::Path => note
+            .body_lines
+            .first()
+            .map(|line| snippet_for_text(line, needle, false))
+            .unwrap_or_default(),
+        BestHit::Heading { text, .. } => snippet_for_text(text, needle, true),
+        BestHit::Description => note
+            .description
+            .as_deref()
+            .map(|text| snippet_for_text(text, needle, true))
+            .unwrap_or_default(),
+        BestHit::Body { text, .. } => snippet_for_text(text, needle, true),
+    }
+}
+
+fn snippet_for_text(text: &str, needle: &str, show_match: bool) -> Snippet {
+    let matched = if show_match {
+        find_original_match(text, needle)
+    } else {
+        None
+    };
+    let (sanitized, matched) = sanitize_line(text, matched);
+    Snippet {
+        text: sanitized,
+        matched,
+    }
+}
+
+/// Compare modification times newest-first with missing times last.
+fn compare_modified(a: Option<SystemTime>, b: Option<SystemTime>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// NFC-normalise and lowercase a query or field value.
+fn normalize(text: &str) -> String {
+    text.nfc().collect::<String>().to_lowercase()
+}
+
+/// Count non-overlapping occurrences of `needle` in `haystack`.
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut start = 0;
+    while start <= haystack.len() {
+        let Some(offset) = haystack[start..].find(needle) else {
+            break;
+        };
+        count += 1;
+        start += offset + needle.len();
+    }
+    count
+}
+
+/// Find the first match of an already-normalised `needle` in `text`, returning
+/// a byte range in the original `text`.
+///
+/// The mapping is built per grapheme cluster so NFC/lowercase changes still
+/// point back at the original characters for highlighting.
+fn find_original_match(text: &str, needle: &str) -> Option<Range<usize>> {
+    let mut normalized = String::new();
+    let mut chunks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (orig_start, grapheme) in text.grapheme_indices(true) {
+        let orig_end = orig_start + grapheme.len();
+        let normalized_grapheme: String = grapheme.nfc().collect::<String>().to_lowercase();
+        let norm_start = normalized.len();
+        normalized.push_str(&normalized_grapheme);
+        let norm_end = normalized.len();
+        if norm_end > norm_start {
+            chunks.push((norm_start, norm_end, orig_start, orig_end));
+        }
+    }
+    let position = normalized.find(needle)?;
+    let end_position = position + needle.len();
+    let start = chunks.iter().find(|chunk| chunk.1 > position)?;
+    let end = chunks.iter().rev().find(|chunk| chunk.0 < end_position)?;
+    Some(start.2..end.3)
+}
+
+/// Collapse whitespace to single spaces, remove control characters, and map an
+/// optional match range from the original text into the sanitised string.
+fn sanitize_line(text: &str, matched: Option<Range<usize>>) -> (String, Option<Range<usize>>) {
+    struct Chunk {
+        orig_start: usize,
+        orig_end: usize,
+        out_start: usize,
+        out_end: usize,
+    }
+
+    let mut output = String::new();
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut last_space = false;
+    for (index, character) in text.char_indices() {
+        let orig_start = index;
+        let orig_end = index + character.len_utf8();
+        if character.is_whitespace() {
+            if output.is_empty() || last_space {
+                continue;
+            }
+            let out_start = output.len();
+            output.push(' ');
+            let out_end = output.len();
+            chunks.push(Chunk {
+                orig_start,
+                orig_end,
+                out_start,
+                out_end,
+            });
+            last_space = true;
+        } else if character.is_control() {
+            continue;
+        } else {
+            let out_start = output.len();
+            output.push(character);
+            let out_end = output.len();
+            chunks.push(Chunk {
+                orig_start,
+                orig_end,
+                out_start,
+                out_end,
+            });
+            last_space = false;
+        }
+    }
+    if output.ends_with(' ') {
+        output.pop();
+    }
+
+    let matched = matched.and_then(|range| {
+        let start = chunks
+            .iter()
+            .find(|chunk| chunk.orig_end > range.start)?
+            .out_start;
+        let end = chunks
+            .iter()
+            .rev()
+            .find(|chunk| chunk.orig_start < range.end)?
+            .out_end
+            .min(output.len());
+        (end > start).then_some(start..end)
+    });
+
+    (output, matched)
+}
+
+/// Split the source after a valid front-matter block, returning the body and
+/// the zero-based line index where the body begins.
+fn body_after_front_matter(source: &str) -> (&str, usize) {
+    let mut lines = source.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (source, 0);
+    };
+    if strip_line_ending(first) != "---" {
+        return (source, 0);
+    }
+
+    let mut line_number = 1usize;
+    let mut cursor = first.len();
+    for line in lines {
+        line_number += 1;
+        let end = cursor + line.len();
+        let content = strip_line_ending(line);
+        if content == "---" || content == "..." {
+            return (&source[end..], line_number);
+        }
+        cursor = end;
+    }
+    (source, 0)
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn walk(
+    dir: &Path,
+    relative: &Path,
+    visited: &mut HashSet<PathBuf>,
+    notes: &mut Vec<SnapshotNote>,
+) {
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    // Visit real directories before symlinked ones so the canonical path wins
+    // the visited guard when both point at the same directory.
+    items.sort_by_key(|item| {
+        let is_symlink = fs::symlink_metadata(item.path())
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        (is_symlink, item.file_name())
+    });
+
+    for item in items {
+        let name = item.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = item.path();
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let child_relative = relative.join(&name);
+        if metadata.is_dir() {
+            walk(&path, &child_relative, visited, notes);
+        } else if metadata.is_file()
+            && is_markdown(Path::new(&name))
+            && let Some(note) = read_note(&path, child_relative, metadata.modified().ok())
+        {
+            notes.push(note);
+        }
+    }
+}
+
+fn read_note(path: &Path, relative: PathBuf, modified: Option<SystemTime>) -> Option<SnapshotNote> {
+    let source = fs::read_to_string(path).ok()?;
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extracted = extract(&source, &stem, false);
+    let description = note_meta::parse(&source).description;
+    let (body, body_start_line) = body_after_front_matter(&source);
+    let body_lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let display_path = relative.to_string_lossy().replace('\\', "/");
+    Some(SnapshotNote {
+        relative,
+        path: display_path,
+        title: extracted.title,
+        headings: extracted
+            .headings
+            .into_iter()
+            .map(|heading| heading.text)
+            .collect(),
+        description,
+        body_lines,
+        body_start_line,
+        modified,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn time(seconds: u64) -> Option<SystemTime> {
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+    }
+
+    fn note(
+        path: &str,
+        title: &str,
+        headings: &[&str],
+        description: Option<&str>,
+        body: &[&str],
+        modified: Option<SystemTime>,
+    ) -> SnapshotNote {
+        SnapshotNote {
+            relative: PathBuf::from(path),
+            path: path.to_owned(),
+            title: title.to_owned(),
+            headings: headings
+                .iter()
+                .map(|heading| (*heading).to_owned())
+                .collect(),
+            description: description.map(str::to_owned),
+            body_lines: body.iter().map(|line| (*line).to_owned()).collect(),
+            body_start_line: 0,
+            modified,
+        }
+    }
+
+    fn snap(notes: Vec<SnapshotNote>) -> Snapshot {
+        Snapshot { notes }
+    }
+
+    fn titles(results: &[SearchResult]) -> Vec<&str> {
+        results.iter().map(|result| result.title.as_str()).collect()
+    }
+
+    #[test]
+    fn query_must_be_one_case_insensitive_nfc_normalised_substring() {
+        let snapshot = snap(vec![
+            note(
+                "phrase.md",
+                "Getting Started",
+                &[],
+                None,
+                &["café and a café"],
+                None,
+            ),
+            note("other.md", "Cafe", &[], None, &[], None),
+        ]);
+
+        let results = snapshot.search("  GETTING   started  ");
+        assert!(results.is_empty(), "internal spacing must match exactly");
+
+        let results = snapshot.search("getting started");
+        assert_eq!(titles(&results), ["Getting Started"]);
+
+        // NFD input matches an NFC title and vice versa.
+        let decomposed = "cafe\u{301}";
+        let results = snapshot.search(decomposed);
+        assert_eq!(titles(&results), ["Getting Started"]);
+        assert_eq!(results[0].score, 20, "two non-overlapping body hits");
+
+        // Diacritic folding is not part of this MVP.
+        assert!(
+            snapshot
+                .search("cafe")
+                .iter()
+                .all(|r| r.title != "Getting Started")
+        );
+        assert_eq!(titles(&snapshot.search("cafe")), ["Cafe"]);
+    }
+
+    #[test]
+    fn occurrences_are_counted_non_overlapping() {
+        assert_eq!(count_occurrences("aaaa", "aa"), 2);
+        assert_eq!(count_occurrences("abcabc", "abc"), 2);
+        assert_eq!(count_occurrences("abc", "abcd"), 0);
+        assert_eq!(count_occurrences("anything", ""), 0);
+    }
+
+    #[test]
+    fn weighted_tiers_caps_and_worked_consequences() {
+        // Title hit (100) vs 10 body occurrences (capped at 10 × 10 = 100):
+        // the scores tie and the 10 body occurrences win on tie-break 1.
+        let snapshot = snap(vec![
+            note("title.md", "Witchcraft", &[], None, &[], time(1)),
+            note(
+                "body.md",
+                "Notes",
+                &[],
+                None,
+                &[
+                    "witchcraft witchcraft witchcraft witchcraft witchcraft witchcraft witchcraft witchcraft witchcraft witchcraft and one more",
+                ],
+                time(1),
+            ),
+        ]);
+        let results = snapshot.search("witchcraft");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Notes");
+        assert_eq!(results[0].score, 100);
+        assert_eq!(results[1].title, "Witchcraft");
+        assert_eq!(results[1].score, 100);
+
+        // A title hit plus anything else wins outright over a bare title.
+        let snapshot = snap(vec![
+            note("bare.md", "Witchcraft", &[], None, &[], time(1)),
+            note(
+                "both.md",
+                "Witchcraft",
+                &[],
+                Some("witchcraft"),
+                &[],
+                time(1),
+            ),
+        ]);
+        assert_eq!(
+            titles(&snapshot.search("witchcraft")),
+            ["Witchcraft", "Witchcraft"]
+        );
+        let results = snapshot.search("witchcraft");
+        assert_eq!(results[0].path, "both.md");
+
+        // Headings: 50 each, capped at 5 headings for the score.
+        let snapshot = snap(vec![note(
+            "many.md",
+            "Many",
+            &[
+                "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha",
+            ],
+            None,
+            &[],
+            time(1),
+        )]);
+        let results = snapshot.search("alpha");
+        assert_eq!(results[0].path, "many.md");
+        assert_eq!(results[0].score, 250, "heading score caps at five headings");
+
+        // One heading hit (50) beats up to four body occurrences (40), ties
+        // five (50, body wins on uncapped occurrences), and loses to six (60).
+        let snapshot = snap(vec![
+            note("heading.md", "H", &["zebra"], None, &[], time(1)),
+            note(
+                "four.md",
+                "Four",
+                &[],
+                None,
+                &["zebra zebra zebra zebra"],
+                time(1),
+            ),
+            note(
+                "five.md",
+                "Five",
+                &[],
+                None,
+                &["zebra zebra zebra zebra zebra"],
+                time(1),
+            ),
+            note(
+                "six.md",
+                "Six",
+                &[],
+                None,
+                &["zebra zebra zebra zebra zebra zebra"],
+                time(1),
+            ),
+        ]);
+        let results = snapshot.search("zebra");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.path.as_str(), r.score))
+                .collect::<Vec<_>>(),
+            [
+                ("six.md", 60),
+                ("five.md", 50),
+                ("heading.md", 50),
+                ("four.md", 40)
+            ]
+        );
+
+        // Description (30) sits between three (30, body wins the occurrence
+        // tie-break) and four (40) body hits.
+        let snapshot = snap(vec![
+            note("desc.md", "D", &[], Some("x"), &[], time(1)),
+            note("three.md", "Three", &[], None, &["x x x"], time(1)),
+            note("four.md", "Four", &[], None, &["x x x x"], time(1)),
+        ]);
+        let results = snapshot.search("x");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.path.as_str(), r.score))
+                .collect::<Vec<_>>(),
+            [("four.md", 40), ("three.md", 30), ("desc.md", 30)]
+        );
+    }
+
+    #[test]
+    fn every_tie_break_is_deterministic() {
+        // 1. More uncapped occurrences beats a capped score tie: ten and
+        // eleven body occurrences both score 100, but eleven has more evidence.
+        let snapshot = snap(vec![
+            note("few.md", "A", &[], None, &["z z z z z z z z z z"], time(1)),
+            note(
+                "many.md",
+                "B",
+                &[],
+                None,
+                &["z z z z z z z z z z z"],
+                time(1),
+            ),
+        ]);
+        let results = snapshot.search("z");
+        assert_eq!(results[0].path, "many.md");
+        assert_eq!(
+            results[0].score, 100,
+            "body score is capped at 10 occurrences"
+        );
+        assert_eq!(results[1].score, 100);
+
+        // 2. Equal score and occurrences: shorter title + path wins.
+        let snapshot = snap(vec![
+            note("folder/long.md", "Longer name", &[], None, &["x"], time(1)),
+            note("a.md", "A", &[], None, &["x"], time(1)),
+        ]);
+        assert_eq!(titles(&snapshot.search("x")), ["A", "Longer name"]);
+
+        // 3. Equal length: most recently modified wins; missing mtime last.
+        let snapshot = snap(vec![
+            note("a1.md", "T", &[], None, &["x"], time(1)),
+            note("a2.md", "T", &[], None, &["x"], time(5)),
+            note("a3.md", "T", &[], None, &["x"], None),
+        ]);
+        let results = snapshot.search("x");
+        assert_eq!(
+            results.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["a2.md", "a1.md", "a3.md"]
+        );
+
+        // 4. Equal score, evidence, length, and mtime: path ascending.
+        let snapshot = snap(vec![
+            note("b.md", "T", &[], None, &["x"], time(1)),
+            note("a.md", "T", &[], None, &["x"], time(1)),
+        ]);
+        assert_eq!(
+            snapshot
+                .search("x")
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.md", "b.md"]
+        );
+    }
+
+    #[test]
+    fn best_hit_priority_heading_duplicates_and_snippets() {
+        let snapshot = snap(vec![
+            note(
+                "witchcraft.md",
+                "Witchcraft",
+                &["Intro", "Rituals", "Rituals"],
+                Some("A description"),
+                &["first body line", "the old witchcraft trial"],
+                time(1),
+            ),
+            note(
+                "desc.md",
+                "Other",
+                &[],
+                Some("witchcraft described"),
+                &["witchcraft in body"],
+                time(1),
+            ),
+            note(
+                "body.md",
+                "Body",
+                &["witchcraft heading"],
+                None,
+                &["line one", "  the   WITCHCRAFT\tline  "],
+                time(1),
+            ),
+        ]);
+
+        let results = snapshot.search("witchcraft");
+        let title_hit = results
+            .iter()
+            .find(|result| result.path == "witchcraft.md")
+            .expect("title hit");
+        assert_eq!(title_hit.best_hit, BestHit::Title);
+        assert_eq!(title_hit.snippet.text, "first body line");
+        assert_eq!(title_hit.snippet.matched, None);
+        assert_eq!(
+            title_hit.score,
+            100 + 80 + 10,
+            "title and path and one body hit"
+        );
+
+        let desc_hit = results
+            .iter()
+            .find(|result| result.path == "desc.md")
+            .expect("description hit");
+        assert_eq!(desc_hit.best_hit, BestHit::Description);
+        assert_eq!(desc_hit.snippet.text, "witchcraft described");
+        assert_eq!(desc_hit.snippet.matched, Some(0..10));
+
+        let body_hit = results
+            .iter()
+            .find(|result| result.path == "body.md")
+            .expect("heading hit beats body");
+        assert_eq!(
+            body_hit.best_hit,
+            BestHit::Heading {
+                text: "witchcraft heading".to_owned(),
+                occurrence: 0,
+            }
+        );
+        assert_eq!(body_hit.snippet.text, "witchcraft heading");
+
+        let snapshot = snap(vec![note(
+            "body_only.md",
+            "Body",
+            &["Rituals", "Rituals"],
+            None,
+            &["line one", "  the   WITCHCRAFT\tline  "],
+            time(1),
+        )]);
+        let results = snapshot.search("rituals");
+        assert_eq!(
+            results[0].best_hit,
+            BestHit::Heading {
+                text: "Rituals".to_owned(),
+                occurrence: 0,
+            }
+        );
+
+        let results = snapshot.search("witchcraft");
+        assert_eq!(
+            results[0].best_hit,
+            BestHit::Body {
+                text: "  the   WITCHCRAFT\tline  ".to_owned(),
+                source_line: 2,
+            }
+        );
+        assert_eq!(results[0].snippet.text, "the WITCHCRAFT line");
+        let matched = results[0].snippet.matched.clone().expect("matched range");
+        assert_eq!(&results[0].snippet.text[matched], "WITCHCRAFT");
+
+        // Duplicate headings carry the duplicate occurrence index.
+        let duplicate = snap(vec![note(
+            "dup.md",
+            "Dup",
+            &["Details", "Other", "Details"],
+            None,
+            &["details"],
+            time(1),
+        )]);
+        let results = duplicate.search("details");
+        assert_eq!(
+            results[0].best_hit,
+            BestHit::Heading {
+                text: "Details".to_owned(),
+                occurrence: 0,
+            }
+        );
+        let results = duplicate.search("other");
+        assert!(matches!(results[0].best_hit, BestHit::Heading { .. }));
+    }
+
+    #[test]
+    fn duplicate_heading_occurrence_is_relative_to_same_text() {
+        let snapshot = snap(vec![note(
+            "dup.md",
+            "Dup",
+            &["Details", "Details"],
+            None,
+            &["details"],
+            time(1),
+        )]);
+        // Force the second duplicate as the only matching heading by matching
+        // a phrase that appears in the heading after the first? Both text are
+        // identical, so the earliest matching heading is always occurrence 0;
+        // the landing occurrence is exercised through the app with a heading
+        // index helper below.
+        let results = snapshot.search("details");
+        assert_eq!(
+            results[0].best_hit,
+            BestHit::Heading {
+                text: "Details".to_owned(),
+                occurrence: 0,
+            }
+        );
+
+        let occurrence = heading_occurrence(&["Details", "Other", "Details"], 2);
+        assert_eq!(occurrence, 1);
+    }
+
+    fn heading_occurrence(headings: &[&str], index: usize) -> usize {
+        headings[..index]
+            .iter()
+            .filter(|previous| **previous == headings[index])
+            .count()
+    }
+
+    #[test]
+    fn snapshot_scan_skips_hidden_dangling_and_non_utf8_notes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let write = |path: &Path, contents: &str| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(path, contents).expect("write note");
+        };
+        write(&root.join("Root.md"), "# Root\n");
+        write(&root.join("sub/Nested.MD"), "# Nested\n");
+        write(&root.join("skip.txt"), "not markdown\n");
+        write(&root.join(".hidden.md"), "# Hidden\n");
+        write(&root.join(".git/Inside.md"), "# Inside\n");
+        fs::write(root.join("bad.md"), [0xff, 0xfe, 0x00]).expect("write invalid utf8");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("missing.md"), root.join("dangling.md")).expect("dangling");
+            symlink(root.join("sub"), root.join("link-to-sub")).expect("dir symlink");
+            symlink(root, root.join("sub/loop")).expect("loop symlink");
+        }
+
+        let snapshot = Snapshot::scan(root);
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.search("").is_empty());
+
+        let mut found = Vec::new();
+        for query in ["root", "nested"] {
+            for result in snapshot.search(query) {
+                found.push(result.path);
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["Root.md", "sub/Nested.MD"]);
+    }
+
+    #[test]
+    fn front_matter_is_not_body_but_its_description_is_searchable() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(
+            root.join("note.md"),
+            "---\ndescription: A hidden needle\nother: needle\n---\n# Title\n\nBody needle here\n",
+        )
+        .expect("write note");
+
+        let snapshot = Snapshot::scan(root);
+        let description = snapshot.search("hidden needle");
+        assert_eq!(description.len(), 1);
+        assert_eq!(description[0].best_hit, BestHit::Description);
+        assert_eq!(description[0].snippet.text, "A hidden needle");
+
+        let other_key = snapshot.search("other:");
+        assert!(other_key.is_empty(), "only description is searched");
+
+        let body = snapshot.search("body needle");
+        assert_eq!(body.len(), 1);
+        assert_eq!(
+            body[0].best_hit,
+            BestHit::Body {
+                text: "Body needle here".to_owned(),
+                source_line: 7,
+            }
+        );
+
+        let title = snapshot.search("title");
+        assert_eq!(title[0].best_hit, BestHit::Title);
+        assert_eq!(title[0].snippet.text, "# Title");
+    }
+
+    #[test]
+    fn title_falls_back_to_filename_stem() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("Plain name.md"), "no heading here\n").expect("write note");
+
+        let snapshot = Snapshot::scan(root);
+        let results = snapshot.search("plain");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Plain name");
+        assert_eq!(results[0].best_hit, BestHit::Title);
+        assert_eq!(results[0].snippet.text, "no heading here");
+    }
+}

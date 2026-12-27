@@ -14,6 +14,7 @@ pub mod images;
 pub mod links;
 pub mod note_meta;
 pub mod reader;
+pub mod search;
 pub mod svg;
 pub mod ui;
 pub mod watch;
