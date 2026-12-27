@@ -112,7 +112,7 @@ impl Confirm {
 }
 
 /// The previous character boundary at or before `index`.
-fn prev_boundary(value: &str, index: usize) -> usize {
+pub(super) fn prev_boundary(value: &str, index: usize) -> usize {
     (0..index)
         .rev()
         .find(|&i| value.is_char_boundary(i))
@@ -120,7 +120,7 @@ fn prev_boundary(value: &str, index: usize) -> usize {
 }
 
 /// The next character boundary after `index`.
-fn next_boundary(value: &str, index: usize) -> usize {
+pub(super) fn next_boundary(value: &str, index: usize) -> usize {
     ((index + 1)..=value.len())
         .find(|&i| value.is_char_boundary(i))
         .unwrap_or(value.len())
@@ -475,7 +475,7 @@ fn is_quit_key(key: &KeyEvent) -> bool {
 /// Whether `key` is a plain typing or answer key: any `Char` without Ctrl or
 /// Alt held. Shift is allowed so shifted letters still type and `Y`/`N` still
 /// answer on terminals that report the Shift modifier.
-fn is_typing(key: &KeyEvent) -> bool {
+pub(super) fn is_typing(key: &KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }

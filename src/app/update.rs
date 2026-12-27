@@ -67,6 +67,9 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.search.is_some() {
+            return self.handle_search_key(key);
+        }
         if self.history.is_some() {
             return self.handle_history_key(key);
         }
@@ -91,6 +94,14 @@ impl App {
                 self.status = None;
                 self.error = None;
             }
+            return Vec::new();
+        }
+
+        if key.code == KeyCode::Char('/') {
+            if self.visual {
+                self.commit_visual();
+            }
+            self.open_search();
             return Vec::new();
         }
 
@@ -174,7 +185,7 @@ impl App {
 
     /// Read and render a note into the reader. Read or render failures stay in
     /// the browser and appear in the message row.
-    fn open_reader(&mut self, path: &Path) {
+    pub(super) fn open_reader(&mut self, path: &Path) {
         self.reader_history.clear();
         self.reader_forward_history.clear();
         self.reset_reader_link_state();

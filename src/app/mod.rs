@@ -6,6 +6,7 @@ mod links;
 pub mod message;
 mod prompt;
 pub mod refresh;
+mod search;
 mod selection;
 
 mod update;
@@ -29,6 +30,7 @@ pub use history::{
 pub use links::{LinkChooser, LinkChooserView, PendingLinkCreate, ReaderLinkView, ReaderPosition};
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
+pub use search::{SEARCH_CHROME_ROWS, SearchView};
 
 /// Rows reserved for the header, message line, footer rule, context line, and help line.
 pub const CHROME_ROWS: u16 = 5;
@@ -83,6 +85,8 @@ pub struct App {
     pub reader: Option<Reader>,
     /// The full-screen commit history view, when open.
     pub history: Option<HistoryView>,
+    /// The full-screen vault search view, when open.
+    pub search: Option<SearchView>,
     /// In-memory link index for the vault root.
     pub index: NoteIndex,
     /// Whether `[[wikilinks]]` are indexed and rendered.
@@ -157,6 +161,7 @@ impl App {
             terminal_height: 24,
             reader: None,
             history: None,
+            search: None,
             index,
             wikilinks: true,
             reader_history: Vec::new(),
@@ -197,6 +202,9 @@ impl App {
         self.viewport = height.saturating_sub(CHROME_ROWS) as usize;
         if let Some(history) = self.history.as_mut() {
             history.resize(width, height);
+        }
+        if let Some(search) = self.search.as_mut() {
+            search.resize(width, height);
         }
         self.ensure_cursor_visible();
 

@@ -577,6 +577,27 @@ impl Reader {
         true
     }
 
+    /// Scroll to the first rendered line containing `text` after trimming it.
+    ///
+    /// Returns `false` when the trimmed text is empty or no rendered line
+    /// contains it, leaving the scroll position unchanged.
+    pub fn scroll_to_line_containing(&mut self, text: &str) -> bool {
+        let needle = text.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let Some(line) = self
+            .content
+            .lines
+            .iter()
+            .position(|line| line_text(line).contains(needle))
+        else {
+            return false;
+        };
+        self.scroll = line.min(self.max_scroll());
+        true
+    }
+
     fn ratio(&self) -> f32 {
         let max = self.max_scroll();
         if max == 0 {

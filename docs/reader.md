@@ -10,7 +10,7 @@ Reads a note and renders its markdown into Ratatui text for the embedded reader,
 
 - Reads a note from disk as UTF-8 and renders it with mdcat's markdown extensions, using the active reader theme's markdown and syntax colors. Wikilinks are parsed according to the `wikilinks` switch.
 - Link-aware rendering: `links::render_links` supplies each link's display, marker (`↗` external, `↴` same-note anchor), footer target, and one-based number. Before mdcat runs, the note text is rewritten in memory so link labels and `[N]` are visible; the note file is untouched. `finish_content` removes mdcat's own reference rows/inline numbers (including the numbers mdcat adds for images) and appends the note footer `[N]: target`. On the image-overlay widget path, labels are emitted as plain text and the footer is appended to the render source so mdcat's widget carries them; loaded image overlays remove their own reference rows.
-- Heading scrolling for link targets: `scroll_to_heading(text, occurrence)` finds the matching rendered line, and `scroll_to(scroll)` restores a saved history position. With the default `Theme`, the markdown colors equal mdcat's `Theme::dark()` and code blocks keep mdcat's built-in syntax highlighter.
+- Heading scrolling for link targets: `scroll_to_heading(text, occurrence)` finds the matching rendered line, and `scroll_to(scroll)` restores a saved history position. Search body hits use `scroll_to_line_containing(text)`: after trimming `text`, it scrolls to the first rendered line containing it, returning `false` without moving for empty or missing text. With the default `Theme`, the markdown colors equal mdcat's `Theme::dark()` and code blocks keep mdcat's built-in syntax highlighter.
 - Wraps rendered markdown to a caller-supplied column width and resolves relative links against the note's directory.
 - Stores the rendered `Text` plus the note source, column width, viewport height, and scroll offset.
 - Scrolling by lines and pages, jumping to the top or bottom, and clamping at both ends.
@@ -83,6 +83,7 @@ impl Reader {
     pub fn bottom(&mut self);
     pub fn scroll_to(&mut self, scroll: usize);
     pub fn scroll_to_heading(&mut self, heading: &str, occurrence: usize) -> bool;
+    pub fn scroll_to_line_containing(&mut self, text: &str) -> bool;
 }
 
 pub use pulldown_cmark_mdcat::ratatui::{ImageCapability, ImagePicker, ImageProtocol, detect_image_picker};
@@ -96,6 +97,7 @@ pub enum ReaderError {
 - `MAX_WIDTH` caps the centered reading column; `CHROME_ROWS` is the header plus help row count used by the app.
 - `open` reads and renders in one step using `Theme::default()`, so a note either opens fully or reports an error before the reader screen is shown. The optional picker enables image overlays; `None` keeps the text fallback. When a picker is set, the note's images are prefetched on `images` after rendering, ordered by their rendered position. The image-adjusted line count is not measured here; the first draw builds the live widget cache and records it. `open_with_theme` is the same with the active `Theme`'s markdown and syntax colors.
 - `open_zellij` / `open_zellij_with_theme` read and render the same way and always prefetch in viewport order, then swap cached raster image markers for blank spacers and attach the painter from `src/zellij_images.rs`, which emits the images around each frame. Images that are still loading, unresolvable images, SVG, and math keep the text treatment.
+- `scroll_to_line_containing` trims its argument and lands on the first rendered line containing that text (clamped to the scroll range); empty text or a source line that did not survive markdown rendering leaves the reader at its current scroll position, so a fresh search open stays at the top.
 - `content` is re-rendered by `resize` when the column width changes. The next draw refreshes the image-adjusted line count, so `max_scroll` counts overlay rows after the first frame. In painter mode `resize` reflows the spacers without refetching images.
 - `reload` re-reads the file, prefetches any new image targets, and re-renders at the current width, then restores the text anchor; the next draw refreshes the image-adjusted line count. In painter mode `reload` rebuilds the painter from the cache. `reload_if_changed` compares the file's current size and modification time with the stamp stored by the last successful load or reload and only calls `reload` when they differ (or metadata is unavailable).
 - `refresh_images` is called by the event loop after image completions arrive. It clears the Kitty widget cache so the next draw sees the new images; in painter mode it renders the note again and reflows the painter, keeping the first visible text line. It never prefetches, so a failed image cannot loop into another completion.

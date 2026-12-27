@@ -1,6 +1,6 @@
 # `app`
 
-Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`, `src/app/links.rs`, `src/app/history.rs`
+Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/selection.rs`, `src/app/clipboard.rs`, `src/app/prompt.rs`, `src/app/refresh.rs`, `src/app/links.rs`, `src/app/history.rs`, `src/app/search.rs`
 
 ## Purpose
 
@@ -17,6 +17,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - Image completions: `refresh_reader_images` asks the open reader to re-render after background loads. The event loop drains a batch of completions and calls it once, then redraws; a render failure closes the reader and reports in the browser message row.
 - Read or render failures stay in the browser and appear in the message row. Ctrl-C still quits while the reader is open.
 - History view: `t` while browsing opens a full-screen, read-only commit history for the vault root and emits `Effect::LoadHistory`. The history state is `Loading`, `Ready(Vec<Commit>)`, `Empty`, or `Error(String)`; `Msg::HistoryLoaded` and `Msg::HistoryLoadFailed` fill it. `j`/`k`/arrows move by commit, `PageDown`/`PageUp` move through rendered lines, `g`/`Home` and `G`/`End` jump to newest/oldest, `Enter`/`Space` toggle the cursor commit, `Right`/`l` expand and `Left`/`h` collapse, `t`/`Esc`/`q` close, and Ctrl-C quits. Expansion only applies to commits with a body; each commit expands independently. Scrolling is tracked in rendered lines (wrapped bodies and blank lines included), and movement, paging, expansion, collapse, and resize keep the cursor commit visible. Reopening starts a fresh load with every row collapsed. While history is open, all other browser keys do nothing and the browser state is preserved untouched so closing restores it exactly. History is not opened from the reader.
+- Search view: `/` while browsing (committing an active visual range first) synchronously reads the vault into a process-local `search::Snapshot` and opens a full-screen search. Query editing reuses the footer prompt's byte-cursor model: printable keys insert characters (including `j`, `k`, `q`, `t`, and `g`), Backspace/Delete remove, and Left/Right/Home/End move the query cursor. Any query change re-scores the snapshot in memory and resets the result cursor to the first hit; no files are re-read while typing. Down/Up and PageDown/PageUp move by result, movement and resize keep the cursor visible, Enter opens the cursor hit in the reader with a fresh reader history and scrolls to its best hit (heading with duplicate occurrence, matching body line, or top for title/path/description), and Esc closes search leaving the browser exactly as it was. Ctrl-C still quits. `/` does nothing in the reader, history view, help overlay, prompt, or confirmation, and closing search drops the snapshot. Search is not opened while another screen or prompt owns the keys.
 - Multi-selection: `Space` toggles the cursor entry; `v` starts a Vim-style range at the cursor that `j`/`k` extend, and a second `v` commits the range. `Space` is ignored while a visual range is active.
 - The internal clipboard: `y` copies and `x` cuts the effective selection, which falls back to the cursor entry when nothing is selected. The clipboard survives navigation; `y`/`x` leave the selection intact until paste or `esc`.
 - Copy/cut status messages (`copied <name>`, `cut <name>`, `<n> items`) and the `nothing selected` status for an empty listing.
@@ -43,6 +44,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - Reading directories. The event loop executes effects with `browser::list`.
 - Reading or rendering note bodies for the reader. That belongs to `src/reader`; note metadata reading lives behind `src/note_meta`'s cache.
 - Running git and parsing commit history. That belongs to `src/history`; the app only holds the loaded commits and view state.
+- Scanning the vault for search, normalising fields, weighted scoring, tie-breaks, and snippet selection. That belongs to `src/search`; the app owns only the interactive `SearchView` state.
 - Drawing either screen. That belongs to `src/ui`.
 - Running the external editor/opener or watching directories. The event loop owns the `watch` watcher, suspends the terminal around `editor::run`, and runs the configured link opener; the app only emits effects and reconciles results.
 - Startup errors. The binary reports those to stderr.
@@ -58,6 +60,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - `crate::images` — the process-wide image store shared with the reader.
 - `crate::links` — the in-memory note/link index, resolver, follow actions, and unresolved-note creation.
 - `crate::reader` — reading, rendering, and scrolling the open note.
+- `crate::search` — the vault snapshot, ranked search results, and best-hit landing data.
 - `crate::ui::theme` — the `Theme` value rendered by `src/ui`.
 
 ## Public API
@@ -66,6 +69,7 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 pub const CHROME_ROWS: u16 = 5;
 pub const HISTORY_CHROME_ROWS: u16 = 3;
 pub const TIMELINE_WIDTH: usize = 3;
+pub const SEARCH_CHROME_ROWS: u16 = 4;
 
 pub fn reading_width(width: u16) -> u16;
 pub fn reading_height(height: u16) -> usize;
@@ -110,6 +114,7 @@ pub struct App {
     pub terminal_height: u16,
     pub reader: Option<Reader>,
     pub history: Option<HistoryView>,
+    pub search: Option<SearchView>,
     pub index: NoteIndex,
     pub wikilinks: bool,
     pub reader_history: Vec<ReaderPosition>,
@@ -242,6 +247,36 @@ impl HistoryView {
     pub fn collapse_cursor(&mut self);
 }
 
+pub struct SearchView {
+    pub query: String,
+    pub query_cursor: usize,
+    pub snapshot: Snapshot,
+    pub results: Vec<SearchResult>,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub viewport: usize,
+    pub width: u16,
+}
+
+impl SearchView {
+    pub fn new(snapshot: Snapshot, width: u16, height: u16) -> Self;
+    pub fn resize(&mut self, width: u16, height: u16);
+    pub fn is_hint(&self) -> bool;
+    pub fn position(&self) -> (usize, usize);
+    pub fn cursor_result(&self) -> Option<&SearchResult>;
+    pub fn insert_char(&mut self, character: char);
+    pub fn backspace(&mut self);
+    pub fn delete(&mut self);
+    pub fn move_query_left(&mut self);
+    pub fn move_query_right(&mut self);
+    pub fn query_home(&mut self);
+    pub fn query_end(&mut self);
+    pub fn move_cursor_by(&mut self, delta: isize);
+    pub fn page_down(&mut self);
+    pub fn page_up(&mut self);
+    pub fn ensure_cursor_visible(&mut self);
+}
+
 pub struct ReaderPosition { pub path: PathBuf, pub scroll: usize }
 pub struct LinkChooser { pub ordinal: usize, pub candidates: Vec<PathBuf> }
 pub struct PendingLinkCreate { pub ordinal: usize, pub target: String }
@@ -250,6 +285,7 @@ pub struct LinkChooserView { pub title: String, pub choices: Vec<String> }
 ```
 
 - `cursor` indexes `entries`; `scroll` is the first rendered list row; `viewport` is the number of list rows available.
+- `SEARCH_CHROME_ROWS` is the search header, query row, footer rule, and help row count; `SearchView::viewport` is the body row height after subtracting it (`height.saturating_sub(4)`). `SearchView::cursor` indexes ranked `results`, while `query_cursor` is a byte offset kept on character boundaries by the prompt boundary helpers. Returning to the browser after search never changes `notes_dir`, `entries`, `cursor`, `scroll`, selections, clipboard, prompt/confirm state, status, or error state.
 - `CHROME_ROWS` is the header, message, footer rule, footer context, and help row count used by browser resize handling. `reading_width` and `reading_height` derive the centered reader column and content height.
 - `reader_history` / `reader_forward_history` are the back/forward reader navigation stacks (each a `ReaderPosition` path + scroll); following a new link pushes onto the back stack and clears the forward stack, and closing the reader discards both; `link_entry` holds digits while a number is pending, and `link_chooser`/`link_create` hold the two modal link flows. `link_notice` is the transient help-row message for invalid numbers and missing headings. `reader_link_view` builds the owned help text and chooser rows for the UI.
 - `reader` is `None` on the browser screen and holds the rendered note plus scroll state on the reader screen. `image_picker` is detected once at startup by the binary and shared by every opened note; `None` keeps the text fallback.
