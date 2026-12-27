@@ -9,6 +9,7 @@ pub mod history;
 pub mod layout;
 pub mod prompt;
 pub mod reader;
+pub mod search;
 pub mod text;
 pub mod theme;
 
@@ -20,10 +21,15 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::ui::theme::Theme;
 
-/// Draw one frame: the reader when a note is open, otherwise the browser.
+/// Draw one frame: search or history when open, otherwise the reader or browser.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let frame_area = frame.area();
     frame.buffer_mut().set_style(frame_area, app.theme.base());
+
+    if app.search.is_some() {
+        search::draw(frame, app, &app.theme, frame.area());
+        return;
+    }
 
     if app.history.is_some() {
         history::draw(frame, app, &app.theme, frame.area());

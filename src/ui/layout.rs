@@ -28,6 +28,16 @@ pub struct HistoryAreas {
     pub help: Rect,
 }
 
+/// The regions of the search screen: header, query row, body, rule, and help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchAreas {
+    pub header: Rect,
+    pub query: Rect,
+    pub body: Rect,
+    pub rule: Rect,
+    pub help: Rect,
+}
+
 /// Split the terminal into header, message, list, footer rule, context, and help.
 pub fn split(area: Rect) -> Areas {
     let [header, message, list, rule, context, help] = Layout::vertical([
@@ -64,6 +74,26 @@ pub fn split_history(area: Rect) -> HistoryAreas {
 
     HistoryAreas {
         header,
+        body,
+        rule,
+        help,
+    }
+}
+
+/// Split the terminal into the search header, query row, body, rule, and help.
+pub fn split_search(area: Rect) -> SearchAreas {
+    let [header, query, body, rule, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    SearchAreas {
+        header,
+        query,
         body,
         rule,
         help,
@@ -114,6 +144,29 @@ mod tests {
         for height in 0..8 {
             let areas = split_history(Rect::new(0, 0, 20, height));
             for row in [areas.header, areas.body, areas.rule, areas.help] {
+                assert!(row.y + row.height <= height);
+            }
+        }
+    }
+
+    #[test]
+    fn search_split_reserves_header_query_and_two_footer_rows() {
+        let areas = split_search(Rect::new(0, 0, 80, 24));
+        assert_eq!(areas.header, Rect::new(0, 0, 80, 1));
+        assert_eq!(areas.query, Rect::new(0, 1, 80, 1));
+        assert_eq!(areas.body, Rect::new(0, 2, 80, 20));
+        assert_eq!(areas.rule, Rect::new(0, 22, 80, 1));
+        assert_eq!(areas.help, Rect::new(0, 23, 80, 1));
+
+        for height in 0..8 {
+            let areas = split_search(Rect::new(0, 0, 20, height));
+            for row in [
+                areas.header,
+                areas.query,
+                areas.body,
+                areas.rule,
+                areas.help,
+            ] {
                 assert!(row.y + row.height <= height);
             }
         }
