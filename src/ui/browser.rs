@@ -141,7 +141,7 @@ fn section_count(app: &App, section: Section) -> usize {
         .filter(|entry| match section {
             Section::Folders => entry.is_dir,
             Section::Notes => entry.is_note(),
-            Section::Code => entry.is_code(),
+            Section::Files => entry.is_note() || entry.is_code(),
         })
         .count()
 }

@@ -38,12 +38,12 @@ link_opener = \"\"
 # \"default\" uses the built-in palette.
 theme = \"\"
 
-# File extensions shown under CODE in the browser. Empty lists markdown notes
-# only. Leading dots are optional and extensions are case-insensitive; \"*\"
-# shows every non-hidden non-markdown file.
+# File extensions shown in the browser's FILES section. Empty lists markdown
+# notes only. Leading dots are optional and extensions are case-insensitive;
+# \"*\" shows every non-hidden non-markdown file.
 code_extensions = []
 
-# Extensions hidden from CODE even when code_extensions allows them. The
+# Extensions hidden from FILES even when code_extensions allows them. The
 # denylist takes precedence over the allowlist (including \"*\"); \"*\" here
 # hides every code file. Same syntax as code_extensions. Markdown notes are
 # never affected.
@@ -101,7 +101,7 @@ pub struct Config {
     pub link_opener: Option<String>,
     /// Active color theme, loaded once from `themes/<name>/theme.toml`.
     pub theme: Theme,
-    /// Non-markdown file extensions shown under `CODE`, minus the
+    /// Non-markdown file extensions shown in `FILES`, minus the
     /// `code_extensions_exclude` denylist (which takes precedence); an empty
     /// allowlist means markdown-only browsing.
     pub code_extensions: CodeExtensions,

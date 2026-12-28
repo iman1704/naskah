@@ -219,7 +219,7 @@ List of ideas. Not in any order of importance.
   - Inline (in-note) find in the reader is deferred.
 
 - Code reading, see [code-reading](code-reading.md) for the full spec:
-  - Read-only viewer for programming-language, config-format, and plain-text files listed under a dedicated `CODE` browser section (code-file glyph/icon to be decided during development); editing stays with the external editor (`e`). Parallel viewer beside the markdown reader — the markdown rendering pipeline and link index stay markdown-only, while search additionally lists allowed code files by filename only (no body text). Highlighting reuses the existing `syntect` dependency and `[syntax]` theme tokens (no new theme keys or dependencies); file visibility is configurable and markdown-only by default.
+  - Read-only viewer for programming-language, config-format, and plain-text files listed beside Markdown notes in the browser's `FILES` section; when no code files are visible, the section is `NOTES`. The code-file glyph/icon is to be decided during development, and editing stays with the external editor (`e`). Parallel viewer beside the markdown reader — the markdown rendering pipeline and link index stay markdown-only, while search additionally lists allowed code files by filename only (no body text). Highlighting reuses the existing `syntect` dependency and `[syntax]` theme tokens (no new theme keys or dependencies); file visibility is configurable and markdown-only by default.
 
 - Tabs to open multiple notes in reader view at the same time
 

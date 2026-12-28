@@ -2,7 +2,9 @@
 
 > Decisions (2026-12-27): read-only code reading alongside notes. Editing
 > stays with the external editor (`e`); no plans to go beyond this scope.
-> Code files get their own dedicated `CODE` section in the browser.
+> Code files share the browser's `FILES` section with notes: Markdown notes
+> first, then code files grouped by extension; when no code files are visible,
+> the section falls back to `NOTES`.
 > Programming languages, config formats, and plain text are all in scope.
 > Binary/non-UTF-8 files are not opened (an error is shown instead).
 
@@ -78,11 +80,14 @@ the pieces that are already extension-agnostic: the `[syntax]` theme and
 
 ## Browser integration
 
-- **Dedicated `CODE` section:** the browser list gains a third section,
-  `CODE`, below `FOLDERS` and `NOTES`. Code files are never merged into
-  `NOTES`. Section labels follow the existing style (`FOLDERS`/`NOTES`).
-  When visibility is markdown-only (the default), the `CODE` section does
-  not appear and the list is exactly as today.
+- **Unified `FILES` section:** when at least one code file is visible, the
+  browser shows `FOLDERS` followed by one `FILES` section with a single total
+  count. Markdown notes come first, then code files grouped by case-insensitive
+  extension in ascending extension order; extensionless/unknown files come
+  last. Filenames sort case-insensitively within each kind or extension group.
+  Language groups have no visible subheaders or extra gaps. When no code files
+  are visible, the browser falls back to the original `NOTES` section and note
+  count, so the default markdown-only list is exactly as before.
 - **Code-file icon (TBD):** code files will have their own icon/glyph in
   the browser list, distinct from the note glyph (`≡`) and the folder glyph
   (`▸`). The exact glyph is **to be decided during development** — this spec
@@ -103,7 +108,7 @@ the pieces that are already extension-agnostic: the `[syntax]` theme and
   preservation rule for notes is unchanged). New-note (`a`) still creates
   markdown only; there is no "new code file" prompt in this MVP.
 - **Empty state:** wording for a folder with no visible entries may need
-  adjusting when the `CODE` section is enabled; the markdown-only wording
+  adjusting when code visibility is enabled; the markdown-only wording
   (`no markdown notes here — …`) stays correct when it is not. Exact text
   is set during development.
 
@@ -203,11 +208,12 @@ fn main() {
 ## Acceptance criteria
 
 - With visibility at its default, the browser behaves exactly as today:
-  markdown notes only, no `CODE` section.
+  markdown notes only under `NOTES`.
 - With code visibility enabled, programming-language, config-format, and
-  plain-text files appear under a dedicated `CODE` section with their own
-  glyph (chosen during development), extensions shown, and no note
-  metadata.
+  plain-text files appear after the notes in a unified `FILES` section with a
+  single total count. Code files are grouped by extension without language
+  subheaders, keep their own glyph and shown extensions, and have no note
+  metadata. With no visible code files, the original `NOTES` section remains.
 - `enter` on a code file opens the read-only highlighted viewer at full
   width; scroll/page/top/bottom keys work; `q`/`Esc` return to the browser
   with the cursor unchanged.
@@ -234,13 +240,14 @@ For the future implementation task; this spec changes no code.
 | Config | `src/config.rs`, `docs/config.md` | `code_extensions` allowlist and `code_extensions_exclude` denylist with markdown-only default; documented in `DEFAULT_CONTENT`; tests for parse/defaults/precedence |
 | Listing | `src/browser.rs`, `docs/browser.md` | `list()` visibility filter beside the existing `.md` rule; entry kind distinguishes note vs. code; folder previews/counts stay markdown-only |
 | Viewer | new `src/code.rs`, new `docs/code.md` | UTF-8 read + size cap, `syntect` highlighting into ratatui text, scroll/page/top/bottom, `reload_if_changed`; mirror the `Reader` surface where sensible |
-| App state/routing | `src/app/mod.rs`, `src/app/update.rs`, `src/app/refresh.rs`, `docs/app.md` | `code_view` beside `reader`; `CODE` section; open dispatch by kind; watcher reload for the open code file; `e` return-to-viewer |
-| Rendering | `src/ui/browser.rs`, new `src/ui/code.rs` (or beside `src/ui/reader.rs`), `docs/ui.md` | `CODE` section rows, code glyph (TBD), full-width viewer draw with its own help row |
+| App state/routing | `src/app/mod.rs`, `src/app/update.rs`, `src/app/refresh.rs`, `docs/app.md` | `code_view` beside `reader`; unified `FILES` section with `NOTES` fallback; open dispatch by kind; watcher reload for the open code file; `e` return-to-viewer |
+| Rendering | `src/ui/browser.rs`, new `src/ui/code.rs` (or beside `src/ui/reader.rs`), `docs/ui.md` | `FILES` rows with a single total count and no language subheaders, original `NOTES` fallback, code glyph, full-width viewer draw with its own help row |
 | Theme reuse | `src/ui/theme.rs`, `docs/ui.md` | Reuse `reader_render_theme()`/`syntect_theme()`; `None` syntax → `SyntaxTheme::default()` for the code viewer; no new keys |
 
 Tests for that task (focused, per the project workflow): visibility
 filtering (default off, allowlist/denylist behaviour, hidden files,
-extension case); listing sections and code titles; open dispatch
+extension case); unified `FILES` listing, `NOTES` fallback, extension grouping
+and code titles; open dispatch
 (markdown → reader, code → viewer, binary → error); highlighting smoke
 tests (known token colours, plain-text fallback, theme on/off); reload on
 save preserving position; size-cap and non-UTF-8 errors; narrow-terminal
@@ -251,7 +258,7 @@ and search matches its spec (including code filenames by config filter).
 
 - The code-file glyph/icon in the browser list.
 - The size/line cap values and their error wording.
-- Tab width, long-line clipping, and empty-state wording with `CODE` on.
+- Tab width, long-line clipping, and empty-state wording with code visibility on.
 - Whether the `?` help overlay documents the code viewer.
 
 ## Deferred / later

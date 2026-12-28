@@ -293,14 +293,16 @@ fn a_failed_code_reload_keeps_the_last_good_content_and_shows_the_error() {
 }
 
 #[test]
-fn code_section_lists_extensions_with_its_own_glyph_and_no_note_metadata() {
+fn files_section_has_total_count_and_notes_precede_grouped_code() {
     let temp = tempfile::tempdir().expect("temp dir");
     let dir = temp.path();
-    fs::write(dir.join("a.md"), "# Note\n").expect("write note");
+    fs::write(dir.join("alpha.md"), "# Alpha\n").expect("write alpha");
+    fs::write(dir.join("beta.md"), "# Beta\n").expect("write beta");
     fs::write(dir.join("main.py"), "print('hi')\n").expect("write code");
-    let filter = CodeExtensions::parse(["py"]);
+    fs::write(dir.join("lib.rs"), "fn main() {}\n").expect("write rust");
+    let filter = CodeExtensions::parse(["py", "rs"]);
     let mut app = app_for(dir, &filter);
-    let note_path = dir.join("a.md");
+    let note_path = dir.join("alpha.md");
     let code_path = dir.join("main.py");
     let meta_text = "---\ndescription: note description\n---\n\nword one two three\n";
     app.update(Msg::NoteMetaLoaded(vec![
@@ -311,15 +313,27 @@ fn code_section_lists_extensions_with_its_own_glyph_and_no_note_metadata() {
     let lines = render_lines(&mut app, 90, 24);
     let text = lines.join("");
 
-    assert!(text.contains("NOTES"));
-    assert!(text.contains("CODE"));
+    assert!(text.contains("FILES 4"), "{text}");
+    assert!(!text.contains("NOTES"), "{text}");
+    assert!(!text.contains("CODE"), "{text}");
     assert!(text.contains("main.py"));
+    assert!(text.contains("lib.rs"));
     assert!(text.contains("</"));
     assert_eq!(
         text.matches("note description").count(),
         1,
         "only the markdown note shows its description"
     );
+
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing row containing {needle}"))
+    };
+    assert!(position("alpha") < position("beta"));
+    assert!(position("beta") < position("main.py"));
+    assert!(position("main.py") < position("lib.rs"));
 
     let code_row = lines
         .iter()
@@ -329,6 +343,21 @@ fn code_section_lists_extensions_with_its_own_glyph_and_no_note_metadata() {
     assert!(!code_row.contains("words"));
     assert!(!code_row.contains("note description"));
     assert!(!code_row.contains("min read"));
+}
+
+#[test]
+fn notes_section_is_kept_when_no_code_files_are_visible() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::write(dir.join("note.md"), "# Note\n").expect("write note");
+    fs::write(dir.join("ignored.rs"), "fn main() {}\n").expect("write rust");
+    let filter = CodeExtensions::parse(["py"]);
+    let mut app = app_for(dir, &filter);
+
+    let text = render_lines(&mut app, 90, 24).join("");
+
+    assert!(text.contains("NOTES 1"), "{text}");
+    assert!(!text.contains("FILES"), "{text}");
 }
 
 #[test]

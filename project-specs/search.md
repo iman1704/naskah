@@ -39,8 +39,9 @@ the browser exactly as it was. Nothing in the view changes files.
   `.`, which also covers `.git/`), follow directory symlinks with a
   visited-path loop guard, skip dangling symlinks. When the combined
   `code_extensions`/`code_extensions_exclude` filter allows code files (the
-  same `browser::CodeExtensions` value that drives the browser's `CODE`
-  section), the same walk also records those visible non-markdown files by
+  same `browser::CodeExtensions` value that drives the browser's `FILES`
+  section, which falls back to `NOTES` when no code files are visible), the
+  same walk also records those visible non-markdown files by
   filename only. The allowlist is empty by default and supports `"*"`; the
   denylist uses the same syntax and wins over explicit allows and `"*"`.
   Exclusions never hide markdown notes. Code files are never read: their

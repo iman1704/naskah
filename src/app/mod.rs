@@ -41,7 +41,7 @@ pub const CHROME_ROWS: u16 = 5;
 pub enum Section {
     Folders,
     Notes,
-    Code,
+    Files,
 }
 
 impl Section {
@@ -50,7 +50,7 @@ impl Section {
         match self {
             Self::Folders => "FOLDERS",
             Self::Notes => "NOTES",
-            Self::Code => "CODE",
+            Self::Files => "FILES",
         }
     }
 }
@@ -88,7 +88,7 @@ pub struct App {
     pub reader: Option<Reader>,
     /// The code or text file open in the read-only code viewer.
     pub code_view: Option<CodeViewer>,
-    /// Non-markdown extensions listed under `CODE`; empty is markdown-only.
+    /// Non-markdown extensions listed in `FILES`; empty is markdown-only.
     pub code_extensions: CodeExtensions,
     /// The full-screen commit history view, when open.
     pub history: Option<HistoryView>,
@@ -528,13 +528,18 @@ fn list_rows(entries: &[Entry]) -> Vec<ListRow> {
         .map(|(index, _)| index)
         .collect();
 
-    let mut rows = Vec::with_capacity(entries.len() + 5);
+    let (file_section, files) = if code.is_empty() {
+        (Section::Notes, notes)
+    } else {
+        (
+            Section::Files,
+            notes.into_iter().chain(code).collect::<Vec<_>>(),
+        )
+    };
+
+    let mut rows = Vec::with_capacity(entries.len() + 3);
     let mut first = true;
-    for (section, indices) in [
-        (Section::Folders, folders),
-        (Section::Notes, notes),
-        (Section::Code, code),
-    ] {
+    for (section, indices) in [(Section::Folders, folders), (file_section, files)] {
         if indices.is_empty() {
             continue;
         }
@@ -590,6 +595,39 @@ mod tests {
         assert_eq!(
             app.rows(),
             [ListRow::Section(Section::Notes), ListRow::Entry(0)]
+        );
+    }
+
+    #[test]
+    fn rows_unify_notes_and_code_when_code_is_present() {
+        let app = app(vec![
+            entry("folder", true),
+            entry("note.md", false),
+            entry("main.py", false),
+            entry("lib.rs", false),
+        ]);
+
+        assert_eq!(
+            app.rows(),
+            [
+                ListRow::Section(Section::Folders),
+                ListRow::Entry(0),
+                ListRow::Gap,
+                ListRow::Section(Section::Files),
+                ListRow::Entry(1),
+                ListRow::Entry(2),
+                ListRow::Entry(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_use_files_when_only_code_is_present() {
+        let app = app(vec![entry("main.py", false)]);
+
+        assert_eq!(
+            app.rows(),
+            [ListRow::Section(Section::Files), ListRow::Entry(0)]
         );
     }
 

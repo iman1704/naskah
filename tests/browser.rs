@@ -358,7 +358,7 @@ fn code_files_are_hidden_by_default_and_filtered_by_extension() {
     assert!(!filter.allows(std::ffi::OsStr::new("note.md")));
     let entries = browser::list_with(dir, &filter).expect("filtered list");
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["docs", "note.md", "config.toml", "main.py"]);
+    assert_eq!(names, ["docs", "note.md", "main.py", "config.toml"]);
     assert_eq!(entries[0].kind(), EntryKind::Folder);
     assert_eq!(entries[1].kind(), EntryKind::Note);
     assert_eq!(entries[2].kind(), EntryKind::Code);
@@ -418,7 +418,7 @@ fn excluded_extensions_are_hidden_even_when_allowed() {
     assert!(!filter.allows(OsStr::new("image.png")));
     let entries = browser::list_with(dir, &filter).expect("filtered list");
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["note.md", "lib.rs", "main.py", "README"]);
+    assert_eq!(names, ["note.md", "main.py", "lib.rs", "README"]);
 
     // Excluding "*" hides every code file, markdown notes unaffected.
     let filter = CodeExtensions::parse_with_exclusions(["*"], ["*"]);
@@ -432,6 +432,28 @@ fn excluded_extensions_are_hidden_even_when_allowed() {
     let filter = CodeExtensions::parse_with_exclusions::<_, &str, _, &str>([], ["py"]);
     assert!(filter.is_markdown_only());
     assert!(!filter.allows(OsStr::new("lib.rs")));
+}
+
+#[test]
+fn code_files_are_grouped_by_extension_with_extensionless_files_last() {
+    use naskah::browser::CodeExtensions;
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::write(dir.join("note.md"), "note").expect("write note");
+    fs::write(dir.join("z.PY"), "print('z')").expect("write z");
+    fs::write(dir.join("a.py"), "print('a')").expect("write a");
+    fs::write(dir.join("a.rs"), "fn main() {}").expect("write rs");
+    fs::write(dir.join("LICENSE"), "license").expect("write license");
+    fs::write(dir.join("README"), "readme").expect("write readme");
+
+    let entries = browser::list_with(dir, &CodeExtensions::parse(["*"])).expect("grouped list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+
+    assert_eq!(
+        names,
+        ["note.md", "a.py", "z.PY", "a.rs", "LICENSE", "README"]
+    );
 }
 
 #[test]

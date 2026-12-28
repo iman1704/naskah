@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-/// Which non-markdown files the browser lists under `CODE`.
+/// Which non-markdown files the browser lists in `FILES`.
 ///
 /// The default is markdown-only: no code files are listed. Extensions are
 /// compared case-insensitively and stored without their leading dot; `*`
@@ -223,10 +223,12 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
 /// Hidden names and entries whose metadata cannot be read (including dangling
 /// symlinks) are skipped. Markdown notes are always listed; non-markdown
 /// regular files are listed when `code` allows them. Order matches the
-/// rendered FOLDERS / NOTES / CODE grouping: folders first, then notes, then
-/// code files, so linear cursor movement follows the on-screen order. Each
-/// kind group is sorted case-insensitively by name, with the exact name as a
-/// tie-breaker.
+/// rendered FOLDERS / FILES grouping: folders first, then notes, then code
+/// files grouped by case-insensitive extension with extensionless files last,
+/// so linear cursor movement follows the on-screen order. Names are sorted
+/// case-insensitively within each kind or extension group, with the exact
+/// name as a tie-breaker. With no visible code files, the rendered file
+/// section falls back to NOTES without changing this order.
 pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, BrowserError> {
     let read_dir = fs::read_dir(dir).map_err(|source| BrowserError::ReadDir {
         path: dir.to_path_buf(),
@@ -266,8 +268,11 @@ pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, Browse
     }
 
     entries.sort_by_cached_key(|entry| {
+        let (extension_rank, extension) = code_extension_group(entry);
         (
             kind_rank(entry),
+            extension_rank,
+            extension,
             entry.name.to_lowercase(),
             entry.name.clone(),
         )
@@ -387,6 +392,21 @@ fn kind_rank(entry: &Entry) -> u8 {
         EntryKind::Folder => 0,
         EntryKind::Note => 1,
         EntryKind::Code => 2,
+    }
+}
+
+/// Code extension grouping key: normalized extension, with extensionless files
+/// ranked after every named extension. Other kinds use a neutral key because
+/// `kind_rank` already separates them.
+fn code_extension_group(entry: &Entry) -> (u8, String) {
+    if !entry.is_code() {
+        return (0, String::new());
+    }
+    match Path::new(&entry.name).extension() {
+        Some(extension) if !extension.is_empty() => {
+            (0, extension.to_string_lossy().to_ascii_lowercase())
+        }
+        _ => (1, String::new()),
     }
 }
 
