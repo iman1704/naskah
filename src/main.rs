@@ -50,6 +50,7 @@ fn run() -> Result<(), Error> {
     let mut app = App::new(config.notes_dir, entries);
     app.set_wikilinks(wikilinks);
     app.code_extensions = config.code_extensions;
+    app.start_search_index();
     app.theme = config.theme;
     app.images.set_fetch_remote(config.fetch_remote_images);
     let editor_command = config.editor;

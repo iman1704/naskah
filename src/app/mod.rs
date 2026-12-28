@@ -13,6 +13,7 @@ mod update;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::browser::{CodeExtensions, Entry};
 use crate::code::{self, CodeViewer};
@@ -20,6 +21,7 @@ use crate::images::ImageStore;
 use crate::links::NoteIndex;
 use crate::note_meta::NoteMetaCache;
 use crate::reader::{self, ImagePicker, Reader};
+use crate::search::Snapshot;
 use crate::ui::theme::Theme;
 use crate::zellij_images::DEFAULT_CELL;
 
@@ -168,6 +170,14 @@ pub struct App {
     pub picker_ready: bool,
     /// Last search request id; background snapshots for older ids are ignored.
     pub search_request: u64,
+    /// Retained full search snapshot, kept in memory for the whole session.
+    pub search_index: Option<Arc<Snapshot>>,
+    /// Whether a background search snapshot build is in flight.
+    pub search_index_pending: bool,
+    /// Vault paths changed while the search view was open or a build was pending.
+    search_index_dirty_paths: Vec<PathBuf>,
+    /// A full search rescan is needed once the current view closes/build lands.
+    search_index_dirty_rescan: bool,
 }
 
 impl App {
@@ -225,6 +235,10 @@ impl App {
             index_pending: false,
             picker_ready: false,
             search_request: 0,
+            search_index: None,
+            search_index_pending: false,
+            search_index_dirty_paths: Vec::new(),
+            search_index_dirty_rescan: false,
         }
     }
 

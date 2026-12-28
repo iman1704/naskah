@@ -1,10 +1,13 @@
 //! Full-screen vault search view state and key handling.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::prompt::{EditAction, edit_action, next_boundary, prev_boundary, word_left, word_right};
 use super::{App, Effect};
-use crate::search::{BestHit, SearchResult, Snapshot};
+use crate::search::{BestHit, RefreshOutcome, SearchResult, Snapshot};
 
 /// Rows reserved for the search header, query row, footer rule, and help row.
 pub const SEARCH_CHROME_ROWS: u16 = 4;
@@ -16,8 +19,8 @@ pub struct SearchView {
     pub query: String,
     /// Byte cursor into `query`, always on a character boundary.
     pub query_cursor: usize,
-    /// Process-local snapshot of the vault, read once when search opens.
-    pub snapshot: Snapshot,
+    /// Shared process-local snapshot of the vault, retained across opens.
+    pub snapshot: Arc<Snapshot>,
     /// Ranked results for the current trimmed query.
     pub results: Vec<SearchResult>,
     /// Index into `results` for the result cursor.
@@ -37,6 +40,11 @@ pub struct SearchView {
 impl SearchView {
     /// Create an empty search view over `snapshot` for the terminal size.
     pub fn new(snapshot: Snapshot, width: u16, height: u16) -> Self {
+        Self::new_shared(Arc::new(snapshot), width, height)
+    }
+
+    /// Create an empty search view over a shared snapshot without cloning it.
+    pub fn new_shared(snapshot: Arc<Snapshot>, width: u16, height: u16) -> Self {
         Self {
             query: String::new(),
             query_cursor: 0,
@@ -53,7 +61,17 @@ impl SearchView {
 
     /// Create a search view while the background full-body snapshot loads.
     pub fn loading(snapshot: Snapshot, width: u16, height: u16, request_id: u64) -> Self {
-        let mut view = Self::new(snapshot, width, height);
+        Self::loading_shared(Arc::new(snapshot), width, height, request_id)
+    }
+
+    /// Create a loading search view over a shared metadata snapshot.
+    pub fn loading_shared(
+        snapshot: Arc<Snapshot>,
+        width: u16,
+        height: u16,
+        request_id: u64,
+    ) -> Self {
+        let mut view = Self::new_shared(snapshot, width, height);
         view.request_id = request_id;
         view.body_pending = true;
         view
@@ -61,6 +79,11 @@ impl SearchView {
 
     /// Replace the snapshot without losing the cursor's selected result.
     pub fn replace_snapshot(&mut self, snapshot: Snapshot, body_pending: bool) {
+        self.replace_snapshot_shared(Arc::new(snapshot), body_pending);
+    }
+
+    /// Replace the snapshot with a shared one without cloning the vault.
+    pub fn replace_snapshot_shared(&mut self, snapshot: Arc<Snapshot>, body_pending: bool) {
         let selected = self.cursor_result().map(|result| result.relative.clone());
         self.snapshot = snapshot;
         self.body_pending = body_pending;
@@ -290,27 +313,110 @@ impl SearchView {
 }
 
 impl App {
-    /// Open search immediately using metadata from the link index, and queue
-    /// a background full scan (note bodies and allowed code filenames).
-    pub(super) fn open_search(&mut self) -> Vec<Effect> {
+    /// Eagerly start building the retained search snapshot in the background.
+    ///
+    /// The binary calls this after configuring code extensions so the first
+    /// search open finds the snapshot ready instead of waiting for a scan.
+    pub fn start_search_index(&mut self) {
+        if self.search_index.is_some() || self.search_index_pending {
+            return;
+        }
+        self.request_search_rebuild();
+    }
+
+    pub(super) fn request_search_rebuild(&mut self) {
         self.search_request = self.search_request.wrapping_add(1);
-        let request_id = self.search_request;
+        self.search_index_pending = true;
+        self.pending_effects.push(Effect::BuildSearch {
+            root: self.root.clone(),
+            code: self.code_extensions.clone(),
+            request_id: self.search_request,
+        });
+    }
+
+    /// Queue or apply a watcher/editor change to the retained search snapshot.
+    pub(super) fn refresh_search_paths(&mut self, paths: &[PathBuf], rescan: bool) {
+        if self.search.is_some() || (self.search_index_pending && self.search_index.is_none()) {
+            if rescan {
+                self.search_index_dirty_rescan = true;
+            } else {
+                self.search_index_dirty_paths.extend(paths.iter().cloned());
+            }
+            return;
+        }
+        self.apply_search_refresh(paths, rescan);
+    }
+
+    fn apply_search_refresh(&mut self, paths: &[PathBuf], rescan: bool) {
+        if self.search_index.is_none() && self.search_index_pending {
+            if rescan {
+                self.search_index_dirty_rescan = true;
+            } else {
+                self.search_index_dirty_paths.extend(paths.iter().cloned());
+            }
+            return;
+        }
+        if rescan {
+            if self.search_index.is_some() {
+                self.request_search_rebuild();
+            }
+            return;
+        }
+        let Some(index) = self.search_index.as_mut() else {
+            return;
+        };
+        let Some(snapshot) = Arc::get_mut(index) else {
+            self.search_index_dirty_paths.extend(paths.iter().cloned());
+            return;
+        };
+        if snapshot.refresh_paths(&self.root, paths, &self.code_extensions)
+            == RefreshOutcome::NeedsRescan
+        {
+            self.request_search_rebuild();
+        }
+    }
+
+    fn flush_search_dirty(&mut self) {
+        if !self.search_index_dirty_rescan && self.search_index_dirty_paths.is_empty() {
+            return;
+        }
+        let rescan = std::mem::take(&mut self.search_index_dirty_rescan);
+        let paths = std::mem::take(&mut self.search_index_dirty_paths);
+        self.apply_search_refresh(&paths, rescan);
+    }
+
+    fn close_search(&mut self) {
+        self.search = None;
+        self.flush_search_dirty();
+    }
+
+    /// Open search instantly from the retained snapshot, or show metadata while
+    /// the background full scan finishes when no snapshot is ready yet.
+    pub(super) fn open_search(&mut self) -> Vec<Effect> {
+        self.flush_search_dirty();
+        if let Some(snapshot) = &self.search_index {
+            self.search = Some(SearchView::new_shared(
+                Arc::clone(snapshot),
+                self.terminal_width,
+                self.terminal_height,
+            ));
+            return Vec::new();
+        }
+        if !self.search_index_pending {
+            self.request_search_rebuild();
+        }
         let snapshot = if self.index_ready {
             Snapshot::from_index(&self.index)
         } else {
             Snapshot::empty()
         };
-        self.search = Some(SearchView::loading(
-            snapshot,
+        self.search = Some(SearchView::loading_shared(
+            Arc::new(snapshot),
             self.terminal_width,
             self.terminal_height,
-            request_id,
+            self.search_request,
         ));
-        vec![Effect::BuildSearch {
-            root: self.root.clone(),
-            code: self.code_extensions.clone(),
-            request_id,
-        }]
+        Vec::new()
     }
 
     /// Route keys while the search view is open.
@@ -329,7 +435,7 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                self.search = None;
+                self.close_search();
             }
             KeyCode::Enter => {
                 self.open_search_result();
@@ -369,7 +475,7 @@ impl App {
         else {
             return;
         };
-        self.search = None;
+        self.close_search();
         let path = self.root.join(&result.relative);
         if result.is_code {
             self.open_code(&path);

@@ -16,6 +16,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Minimum number of files before a scan fans out across worker threads.
+const PARALLEL_SCAN_THRESHOLD: usize = 8;
+
 use memchr::memmem::Finder;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -44,6 +47,31 @@ const BODY_CAP: usize = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     notes: Vec<SnapshotNote>,
+}
+
+/// Result of reconciling one or more vault paths with a loaded snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// At least one snapshot entry changed.
+    Updated,
+    /// Nothing in the snapshot needed to change.
+    Unchanged,
+    /// A directory changed; a full background scan is needed.
+    NeedsRescan,
+}
+
+/// A file discovered during a walk, ready to be read by a worker.
+enum ScanTask {
+    Note {
+        path: PathBuf,
+        relative: PathBuf,
+        modified: Option<SystemTime>,
+    },
+    Code {
+        name: std::ffi::OsString,
+        relative: PathBuf,
+        modified: Option<SystemTime>,
+    },
 }
 
 /// What one snapshot note holds. Built from a single read of the source.
@@ -166,10 +194,124 @@ impl Snapshot {
     /// (with extension) is the title. The markdown-only default keeps the
     /// scan notes-only, and exclusions never hide markdown notes.
     pub fn scan_with(root: &Path, code: &CodeExtensions) -> Self {
-        let mut notes = Vec::new();
+        let mut tasks = Vec::new();
         let mut visited = HashSet::new();
-        walk(root, Path::new(""), &mut visited, &mut notes, code);
-        Self { notes }
+        walk(root, Path::new(""), &mut visited, &mut tasks, code);
+        Self {
+            notes: process_tasks(tasks),
+        }
+    }
+
+    /// Reconcile the snapshot after one reported path changed.
+    ///
+    /// Markdown and allowed code files are re-read immediately; removed paths
+    /// drop their entries (including descendants of a removed directory). An
+    /// existing directory returns [`RefreshOutcome::NeedsRescan`] because it
+    /// may contain added or removed files, asking the caller to schedule a
+    /// full background scan.
+    pub fn refresh_path(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        code: &CodeExtensions,
+    ) -> RefreshOutcome {
+        let Some(relative) = relative_key(root, path) else {
+            return RefreshOutcome::Unchanged;
+        };
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        match fs::metadata(&absolute) {
+            Ok(metadata) if metadata.is_dir() => RefreshOutcome::NeedsRescan,
+            Ok(metadata) if metadata.is_file() => {
+                let name = absolute
+                    .file_name()
+                    .or_else(|| relative.file_name())
+                    .map(std::ffi::OsStr::to_os_string)
+                    .unwrap_or_default();
+                if is_markdown(&relative) {
+                    let note = read_note(&absolute, relative.clone(), metadata.modified().ok());
+                    match note {
+                        Some(note) => {
+                            self.replace_entry(relative, Some(note));
+                            RefreshOutcome::Updated
+                        }
+                        None => {
+                            let changed = self.remove_entry(&relative);
+                            if changed {
+                                RefreshOutcome::Updated
+                            } else {
+                                RefreshOutcome::Unchanged
+                            }
+                        }
+                    }
+                } else if code.allows(&name) {
+                    let entry = code_entry(&name, relative.clone(), metadata.modified().ok());
+                    self.replace_entry(relative, Some(entry));
+                    RefreshOutcome::Updated
+                } else if self.remove_entry(&relative) {
+                    RefreshOutcome::Updated
+                } else {
+                    RefreshOutcome::Unchanged
+                }
+            }
+            _ => {
+                let changed = self.remove_subtree(&relative);
+                if changed {
+                    RefreshOutcome::Updated
+                } else {
+                    RefreshOutcome::Unchanged
+                }
+            }
+        }
+    }
+
+    /// Reconcile a batch of changed paths, returning whether any path still
+    /// needs a full rescan while keeping the updates already applied.
+    pub fn refresh_paths(
+        &mut self,
+        root: &Path,
+        paths: &[PathBuf],
+        code: &CodeExtensions,
+    ) -> RefreshOutcome {
+        let mut outcome = RefreshOutcome::Unchanged;
+        for path in paths {
+            match self.refresh_path(root, path, code) {
+                RefreshOutcome::NeedsRescan => outcome = RefreshOutcome::NeedsRescan,
+                RefreshOutcome::Updated if outcome == RefreshOutcome::Unchanged => {
+                    outcome = RefreshOutcome::Updated;
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    fn replace_entry(&mut self, relative: PathBuf, entry: Option<SnapshotNote>) {
+        if let Some(index) = self.notes.iter().position(|note| note.relative == relative) {
+            if let Some(entry) = entry {
+                self.notes[index] = entry;
+            } else {
+                self.notes.remove(index);
+            }
+        } else if let Some(entry) = entry {
+            self.notes.push(entry);
+        }
+    }
+
+    fn remove_entry(&mut self, relative: &Path) -> bool {
+        let before = self.notes.len();
+        self.notes.retain(|note| note.relative != relative);
+        self.notes.len() != before
+    }
+
+    fn remove_subtree(&mut self, relative: &Path) -> bool {
+        let before = self.notes.len();
+        self.notes
+            .retain(|note| !note.relative.starts_with(relative));
+        self.notes.len() != before
     }
 
     /// Build the metadata-only snapshot from an already scanned link index.
@@ -403,7 +545,36 @@ fn compare_modified(a: Option<SystemTime>, b: Option<SystemTime>) -> std::cmp::O
 
 /// NFC-normalise and lowercase a query or field value.
 fn normalize(text: &str) -> String {
-    text.nfc().collect::<String>().to_lowercase()
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.nfc().collect::<String>().to_lowercase()
+    }
+}
+
+/// Convert an absolute-in-vault or relative path into its snapshot key.
+fn relative_key(root: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_path_buf());
+    }
+    let root = fs::canonicalize(root).ok()?;
+    if let Ok(relative) = path.strip_prefix(&root) {
+        return Some(relative.to_path_buf());
+    }
+    if let Ok(canonical) = fs::canonicalize(path)
+        && let Ok(relative) = canonical.strip_prefix(&root)
+    {
+        return Some(relative.to_path_buf());
+    }
+    let parent = fs::canonicalize(path.parent()?).ok()?;
+    parent
+        .join(path.file_name()?)
+        .strip_prefix(&root)
+        .ok()
+        .map(Path::to_path_buf)
 }
 
 /// Count non-overlapping occurrences of the finder's needle in `haystack`.
@@ -560,7 +731,7 @@ fn walk(
     dir: &Path,
     relative: &Path,
     visited: &mut HashSet<PathBuf>,
-    notes: &mut Vec<SnapshotNote>,
+    tasks: &mut Vec<ScanTask>,
     code: &CodeExtensions,
 ) {
     let Ok(canonical) = fs::canonicalize(dir) else {
@@ -576,8 +747,9 @@ fn walk(
     // Visit real directories before symlinked ones so the canonical path wins
     // the visited guard when both point at the same directory.
     items.sort_by_key(|item| {
-        let is_symlink = fs::symlink_metadata(item.path())
-            .map(|metadata| metadata.file_type().is_symlink())
+        let is_symlink = item
+            .file_type()
+            .map(|file_type| file_type.is_symlink())
             .unwrap_or(false);
         (is_symlink, item.file_name())
     });
@@ -593,14 +765,87 @@ fn walk(
         };
         let child_relative = relative.join(&name);
         if metadata.is_dir() {
-            walk(&path, &child_relative, visited, notes, code);
+            walk(&path, &child_relative, visited, tasks, code);
         } else if metadata.is_file() && is_markdown(Path::new(&name)) {
-            if let Some(note) = read_note(&path, child_relative, metadata.modified().ok()) {
-                notes.push(note);
-            }
+            tasks.push(ScanTask::Note {
+                path,
+                relative: child_relative,
+                modified: metadata.modified().ok(),
+            });
         } else if metadata.is_file() && code.allows(&name) {
-            notes.push(code_entry(&name, child_relative, metadata.modified().ok()));
+            tasks.push(ScanTask::Code {
+                name,
+                relative: child_relative,
+                modified: metadata.modified().ok(),
+            });
         }
+    }
+}
+
+/// Read and parse discovered files, fanning out across threads for larger
+/// vaults while preserving the walk's deterministic task order.
+fn process_tasks(tasks: Vec<ScanTask>) -> Vec<SnapshotNote> {
+    if tasks.len() < PARALLEL_SCAN_THRESHOLD {
+        return tasks.into_iter().filter_map(process_task).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(tasks.len());
+    if workers <= 1 {
+        return tasks.into_iter().filter_map(process_task).collect();
+    }
+    let chunk_size = tasks.len().div_ceil(workers);
+    let collected = std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_index, chunk)| {
+                scope.spawn(move || {
+                    let base = chunk_index * chunk_size;
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(offset, task)| {
+                            process_task_ref(task).map(|note| (base + offset, note))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut collected = Vec::with_capacity(tasks.len());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                collected.extend(part);
+            }
+        }
+        collected
+    });
+    let mut notes: Vec<Option<SnapshotNote>> = vec![None; tasks.len()];
+    for (index, note) in collected {
+        if let Some(slot) = notes.get_mut(index) {
+            *slot = Some(note);
+        }
+    }
+    notes.into_iter().flatten().collect()
+}
+
+fn process_task(task: ScanTask) -> Option<SnapshotNote> {
+    process_task_ref(&task)
+}
+
+fn process_task_ref(task: &ScanTask) -> Option<SnapshotNote> {
+    match task {
+        ScanTask::Note {
+            path,
+            relative,
+            modified,
+        } => read_note(path, relative.clone(), *modified),
+        ScanTask::Code {
+            name,
+            relative,
+            modified,
+        } => Some(code_entry(name, relative.clone(), *modified)),
     }
 }
 

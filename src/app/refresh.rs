@@ -91,6 +91,7 @@ impl App {
         } else {
             self.index.refresh_paths(paths);
         }
+        self.refresh_search_paths(paths, rescan);
     }
 
     /// Re-extract `path` immediately after the external editor exits, then
@@ -98,6 +99,7 @@ impl App {
     /// keeps link numbers and targets correct without waiting for the watcher.
     pub fn apply_editor_exit(&mut self, path: &Path) {
         self.index.reindex_file(path);
+        self.refresh_search_paths(&[path.to_path_buf()], false);
         self.apply_note_changed(path);
     }
 

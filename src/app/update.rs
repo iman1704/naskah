@@ -70,10 +70,11 @@ impl App {
                     self.index = index;
                     self.index_ready = true;
                     self.index_pending = false;
-                    if self
-                        .search
-                        .as_ref()
-                        .is_some_and(|search| search.body_pending)
+                    if self.search_index.is_none()
+                        && self
+                            .search
+                            .as_ref()
+                            .is_some_and(|search| search.body_pending)
                     {
                         let snapshot = crate::search::Snapshot::from_index(&self.index);
                         if let Some(search) = self.search.as_mut() {
@@ -88,13 +89,28 @@ impl App {
                 Vec::new()
             }
             Msg::SearchLoaded {
-                snapshot,
+                mut snapshot,
                 request_id,
             } => {
-                if let Some(search) = self.search.as_mut()
-                    && search.request_id == request_id
-                {
-                    search.replace_snapshot(snapshot, false);
+                if request_id == self.search_request {
+                    let mut needs_rebuild = std::mem::take(&mut self.search_index_dirty_rescan);
+                    let dirty_paths = std::mem::take(&mut self.search_index_dirty_paths);
+                    if !needs_rebuild
+                        && !dirty_paths.is_empty()
+                        && snapshot.refresh_paths(&self.root, &dirty_paths, &self.code_extensions)
+                            == crate::search::RefreshOutcome::NeedsRescan
+                    {
+                        needs_rebuild = true;
+                    }
+                    let snapshot = std::sync::Arc::new(snapshot);
+                    self.search_index = Some(std::sync::Arc::clone(&snapshot));
+                    self.search_index_pending = false;
+                    if let Some(search) = self.search.as_mut() {
+                        search.replace_snapshot_shared(snapshot, false);
+                    }
+                    if needs_rebuild {
+                        self.request_search_rebuild();
+                    }
                 }
                 Vec::new()
             }

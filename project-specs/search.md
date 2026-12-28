@@ -19,6 +19,17 @@
 > are unaffected. Code results score as the title at weight 100, use the
 > `</` row glyph, and `Enter` opens them in the code viewer at the top. They
 > appear when the background full scan replaces the metadata snapshot.
+>
+> Updated (2026-12-29): the full search snapshot is now built eagerly in the
+> background at startup, retained in memory as an `Arc` for the whole app
+> session, and shared across search opens without cloning. Watcher and
+> `apply_editor_exit` changes reconcile the retained snapshot incrementally,
+> or queue a background rebuild for directory changes while the old snapshot
+> stays usable. Larger scans read/parse files in parallel using standard
+> threads. Still no persistent on-disk index; first search open after startup
+> indexing is ready, and reopening never reindexes. The goal is that
+> `searching vault…` appears for less than 0.1s even when opening `/` and
+> typing immediately once the startup build has landed.
 
 ## Summary
 
@@ -50,38 +61,53 @@ the browser exactly as it was. Nothing in the view changes files.
 - **Browser only:** `/` is handled in the normal browser state only. It is
   not handled in the reader (no in-note find in this MVP), while a prompt,
   confirmation, help overlay, or history view is open.
-- **Two-phase snapshot on open:** `/` opens the search view immediately with
-  no synchronous filesystem scan and emits
-  `Effect::BuildSearch { root, code, request_id }`, carrying
-  `App::code_extensions`. If the link index is ready, the initial
-  metadata-only snapshot is built from it
-  (`search::Snapshot::from_index(&App.index)`) with no disk I/O: title,
-  path, headings, front-matter description, and modification time are
-  cloned from `links::NoteIndex`, with empty bodies. Code entries are not
-  in the link index, so none appear in the metadata snapshot. If the index
-  is still loading, `Snapshot::empty()` is used; if `Msg::IndexLoaded`
-  arrives while search is open and body text is still pending, the metadata
-  snapshot is refreshed from the index. The event loop runs the full
-  `search::Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search`
-  thread — not the shared FIFO background worker, so it does not queue
-  behind the startup link-index build — and delivers
-  `Msg::SearchLoaded { snapshot, request_id }`. Each keystroke re-scores the
-  loaded snapshot in memory; no file is re-read while typing.
-- **Loading and stale requests:** while the body scan runs,
-  `SearchView::body_pending` is true. Title/path/heading/description queries
-  return results immediately from the metadata snapshot; body matches and
-  code filename results become available when the full snapshot arrives.
-  `Msg::SearchLoaded` replaces the snapshot
-  (`SearchView::replace_snapshot(snapshot, false)`) only if its `request_id`
-  matches the open view; stale results for older requests are ignored,
-  including after `Esc` and reopening. On replacement the result cursor
-  stays on the same selected result by relative path when it still matches,
-  otherwise it falls back to the first result or empty as normal. Closing
-  the view drops the snapshot.
-- **Stale while open:** edits made elsewhere while search is open appear
-  the next time it is opened. There is no live refresh and no watcher
-  change, and no live watcher updates to the search snapshot (the same
-  snapshot semantics as the history view).
+- **Eager, retained snapshot:** after configuring `code_extensions`, the
+  binary calls `App::start_search_index()`, which queues one
+  `Effect::BuildSearch { root, code, request_id }` at startup. The event
+  loop runs the full `search::Snapshot::scan_with(&root, &code)` on a
+  dedicated `naskah-search` thread — not the shared FIFO background worker
+  — and delivers `Msg::SearchLoaded { snapshot, request_id }`. The full
+  snapshot is retained in `App::search_index` as an `Arc` for the whole
+  session. Scans of eight or more files read, parse, and normalise files in
+  parallel on standard-library worker threads while preserving walk order.
+  Each keystroke re-scores the in-memory snapshot; no file is re-read while
+  typing. Nothing is stored on disk.
+- **Instant open from retained memory:** `/` always opens the view
+  immediately with no synchronous filesystem scan. When the retained
+  snapshot exists, the view shares the same `Arc` via
+  `SearchView::new_shared` without cloning vault data and emits no
+  `BuildSearch` effect; full body and code results are already available.
+  Closing search with `Esc` or opening a result keeps the retained
+  snapshot, so reopening never reindexes.
+- **Fallback while startup build is pending:** if `/` is opened before any
+  snapshot exists, the view reuses the in-flight eager build (or queues one
+  if none was started). It shows a metadata-only snapshot built from
+  `Snapshot::from_index(&App.index)` when the link index is ready (zero
+  disk I/O; empty bodies, no code entries) or `Snapshot::empty()` otherwise;
+  `SearchView::body_pending` is true until `Msg::SearchLoaded` lands, and
+  `Msg::IndexLoaded` refreshes that metadata fallback only while no retained
+  snapshot exists. Body/code results appear when the full snapshot arrives.
+- **Loading and stale requests:** `Msg::SearchLoaded` is accepted only when
+  its `request_id` matches `App::search_request`; stale ids are ignored. On
+  acceptance it stores the retained snapshot, replaces any open view's
+  shared snapshot (`SearchView::replace_snapshot_shared`) with
+  `body_pending` false, and applies any watcher/editor changes queued while
+  the build was in flight. On replacement the result cursor stays on the
+  same selected result by relative path when it still matches, otherwise it
+  falls back to the first result or empty as normal.
+- **Incremental freshness:** `Msg::VaultChanged` and `apply_editor_exit`
+  reconcile the retained snapshot with `Snapshot::refresh_paths`: changed
+  markdown files are re-read and replaced by relative path, allowed code
+  files rebuild their filename-only record, removed paths drop matching
+  entries (including a removed directory's subtree), and non-indexed paths
+  are ignored. An existing directory (or a `rescan` watcher batch) returns
+  `RefreshOutcome::NeedsRescan`, which queues a background `BuildSearch`
+  while the old snapshot stays usable; the new snapshot replaces it on
+  arrival. Paths reported while search is open (or while a build is in
+  flight) are queued and applied when the view closes / the build lands
+  (changes while open appear on the next open; there are no live result
+  updates inside the open view). Edits made while search is closed appear
+  on the next open without a full scan for file-level changes.
 - **Unreadable files:** a note that cannot be read or is not valid UTF-8 is
   skipped silently. A code file is listed by filename without being read;
   opening it still reports the code viewer's error in the browser message
@@ -92,10 +118,12 @@ the browser exactly as it was. Nothing in the view changes files.
   `pulldown-cmark` are already used by the link index.)
 - **Scoring is synchronous; scanning is not:** query scoring on each
   keystroke runs on the single-threaded event loop against the in-memory
-  snapshot. The full vault body scan runs off the event loop on the
-  dedicated search thread per open; there is no debouncing, no persistent
-  index, no SQLite, and no shared background worker for search. Linear
-  scans are the design; a few-thousand-note vault is the assumed scale.
+  snapshot. The full vault body scan runs once eagerly off the event loop on
+  the dedicated search thread, fans out file processing over standard
+  threads, and is retained for the session; directory-change rebuilds reuse
+  that thread. There is no debouncing, no persistent index, no SQLite, and
+  no shared background worker for search. Linear scans are the design; a
+  few-thousand-note vault is the assumed scale.
 
 ### What each snapshot note holds
 
@@ -314,24 +342,31 @@ the note opens at the top.
   files match their filename only.
 - No actions on results beyond opening (no edit, trash, copy, or rename
   from search), and no result preview/peek pane.
-- No live updates while the view is open, no persisted index, no
-  long-lived background indexer or shared worker for search (only the
-  one-shot per-open body scan), and no search-specific configuration keys.
+- No live updates while the view is open (queued changes appear on the next
+  open), no persisted index, no long-lived file-watcher indexer beyond the
+  app's startup scan plus on-demand rebuilds, no shared FIFO background
+  worker for search, and no search-specific configuration keys.
 
 ## Acceptance criteria
 
 - `/` in the browser opens search immediately over every visible note in
   the vault; opening performs no synchronous disk scan. `/` does nothing in
   the reader, history, help overlay, prompt, or confirm.
-- Opening emits a background full-scan request carrying the configured
-  `CodeExtensions` filter (allowlist minus denylist); stale results for older requests are ignored,
-  including after closing and reopening search. The full snapshot replaces
-  the metadata snapshot without losing the selected result by relative path
-  when it still matches.
-- While body text is loading, metadata queries return results immediately,
-  a query with no current results shows `searching vault…` (not the
-  no-results message), and the help row includes the indexing suffix.
-  Code filename results appear only once the background full scan arrives.
+- Startup queues one background full-scan request carrying the configured
+  `CodeExtensions` filter (allowlist minus denylist); stale results for
+  older request ids are ignored. The full snapshot is retained in memory
+  across search opens and replaces the metadata snapshot without losing the
+  selected result by relative path when it still matches. Once ready,
+  opening `/` and reopening after `Esc`/Enter emit no scan, show no
+  `searching vault…`, and expose full body/code results immediately.
+  File-level watcher/editor changes update the retained snapshot without a
+  full scan; directory changes queue a background rebuild while the old
+  snapshot remains usable.
+- While body text is loading (only before the first eager build lands),
+  metadata queries return results immediately, a query with no current
+  results shows `searching vault…` (not the no-results message), and the
+  help row includes the indexing suffix. Code filename results appear only
+  once the background full scan arrives.
 - With code visibility at its default (empty `code_extensions`), search
   stays markdown-only even when `code_extensions_exclude` is non-empty. With
   allowed extensions or `"*"`, visible code files allowed after exclusions
@@ -348,12 +383,13 @@ the note opens at the top.
   the top. A code result opens in the code viewer at the top; open errors
   stay in the browser message row.
 - `Esc` closes search and restores the browser — directory, cursor, scroll,
-  selection, clipboard, visual state — exactly as it was; the snapshot is
-  dropped.
+  selection, clipboard, visual state — exactly as it was; the retained
+  snapshot stays in memory for the next open.
 - Empty query shows the hint and no rows; a query with no matches shows
   the no-results line once loading completes; narrow terminals drop
   snippet, then path, then truncate the title, without panicking.
-- Search performs no filesystem writes and no watcher or config changes.
+- Search performs no filesystem writes, creates no persistent index, and
+  makes no config changes.
 
 ## Implementation map
 
@@ -361,10 +397,10 @@ Implemented layout:
 
 | Area | Where | Change |
 |---|---|---|
-| Snapshot + scoring | `src/search.rs`, `docs/search.md` | Walk, read-once snapshot with one owned body string (reuse `links::extract` and `note_meta::parse_description`), filename-only code records for files allowed by `CodeExtensions` after exclusions via `Snapshot::scan_with`, metadata-only `Snapshot::from_index` and `Snapshot::empty`, normalisation, weighted scoring, best-hit selection; unit tests |
-| View state + keys | `src/app/search.rs` | `SearchView` (query + cursor into `Prompt`-style editing, snapshot, results, cursor/scroll, `request_id`, `body_pending`), `new`/`loading`/`replace_snapshot`, cursor preservation by relative path, Enter routing to `open_code` for code results and `open_reader` for notes; app tests |
-| Routing | `src/app/update.rs`, `src/app/mod.rs`, `src/app/message.rs` | `/` opens from browser state with metadata/empty snapshot and emits `Effect::BuildSearch { root, code, request_id }`; `Msg::SearchLoaded` accepted only for the current `request_id`; `Msg::IndexLoaded` refreshes a pending search snapshot; `App::search_request`; search keys checked beside history (before prompt/confirm); resize forwarding like history |
-| Background scan | `src/main.rs` | `Effect::BuildSearch` runs `Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search` thread directly (not the shared FIFO worker) and sends `Msg::SearchLoaded` |
+| Snapshot + scoring | `src/search.rs`, `docs/search.md` | Walk, parallel read-once snapshot with one owned body string (reuse `links::extract` and `note_meta::parse_description`), filename-only code records for files allowed by `CodeExtensions` after exclusions via `Snapshot::scan_with`, metadata-only `Snapshot::from_index` and `Snapshot::empty`, incremental `refresh_path`/`refresh_paths` returning `RefreshOutcome` (`Updated`/`Unchanged`/`NeedsRescan`), ASCII-fast normalisation, weighted scoring, best-hit selection; unit tests |
+| View state + keys | `src/app/search.rs` | `SearchView` (query + cursor into `Prompt`-style editing, shared `Arc<Snapshot>`, results, cursor/scroll, `request_id`, `body_pending`), `new`/`new_shared`/`loading`/`loading_shared`/`replace_snapshot`/`replace_snapshot_shared`, cursor preservation by relative path, Enter routing to `open_code` for code results and `open_reader` for notes; app tests |
+| Routing + retention | `src/app/update.rs`, `src/app/mod.rs`, `src/app/search.rs`, `src/app/refresh.rs`, `src/app/message.rs` | `App::start_search_index` queues one eager `BuildSearch`; `App::search_index` retains the full snapshot as `Arc`, `search_index_pending` tracks builds, dirty path/rescan queues defer changes reported while open or pending; `/` shares the retained snapshot (no scan) or falls back to metadata/empty while pending; `Msg::SearchLoaded` accepted only for current `App::search_request`, stores/updates shared snapshot and applies queued changes; `Msg::VaultChanged` and `apply_editor_exit` call `refresh_search_paths` for incremental updates or a background rebuild on directory reports; closing search retains the snapshot; `Msg::IndexLoaded` refreshes metadata only while no retained snapshot exists; search keys checked beside history (before prompt/confirm); resize forwarding like history |
+| Background scan | `src/main.rs` | `run()` calls `app.start_search_index()` after configuring code extensions; `Effect::BuildSearch` runs `Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search` thread directly (not the shared FIFO worker) and sends `Msg::SearchLoaded` |
 | Rendering | `src/ui/search.rs`, `src/ui/mod.rs` | Full-screen draw branch like history; `</` code rows with no snippet; `searching vault…` while pending with no results; help suffix ` · indexing vault…`; snippet windowing in `src/ui/text.rs` if needed; theme tokens only |
 | Landing | `src/reader.rs` | `scroll_to_line_containing(text)` beside `scroll_to_heading` |
 | Help | `src/ui/help.rs` | Add `/ search` (the `?` overlay; the one-line help bar is already full) |
@@ -392,4 +428,5 @@ without panics including `</` rows.
 - Fuzzy subsequence matching as an automatic fallback when a substring
   query finds nothing.
 - Search over tags and other front-matter fields once those are indexed
-  (linking Tier 1), and live snapshot refresh from watcher events.
+  (linking Tier 1), and live result refresh while the search view is already
+  open (today changes are applied when the view closes).

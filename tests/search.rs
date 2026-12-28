@@ -218,27 +218,182 @@ fn search_uses_an_index_that_lands_later_and_ignores_stale_snapshots() {
     press(&mut app, KeyCode::Esc);
     assert!(app.search.is_none());
     let new_effects = open_search_loading(&mut app);
-    let new_id = new_effects
-        .into_iter()
-        .find_map(|effect| match effect {
-            Effect::BuildSearch { request_id, .. } => Some(request_id),
-            _ => None,
-        })
-        .expect("new search request");
-    assert_ne!(new_id, old_id);
+    assert!(
+        new_effects.is_empty(),
+        "reopening reuses the in-flight build instead of scanning again"
+    );
+    assert!(app.search.as_ref().unwrap().body_pending);
 
-    // A late snapshot from the closed view must not mark the new view ready.
+    // A snapshot for an unrelated request id must not mark the view ready.
     app.update(Msg::SearchLoaded {
         snapshot: Snapshot::scan(dir.path()),
-        request_id: old_id,
+        request_id: old_id.wrapping_add(1),
     });
     assert!(app.search.as_ref().unwrap().body_pending);
 
     app.update(Msg::SearchLoaded {
         snapshot: Snapshot::scan(dir.path()),
-        request_id: new_id,
+        request_id: old_id,
     });
     assert!(!app.search.as_ref().unwrap().body_pending);
+}
+
+#[test]
+fn eager_search_index_is_retained_across_opens_and_updated_incrementally() {
+    let dir = vault(&[
+        ("alpha.md", "# Alpha\n\nfirst body needle\n"),
+        ("beta.md", "# Beta\n\nsecond body needle\n"),
+    ]);
+    let mut app = app_for(dir.path());
+
+    // Eager startup build: queued once and carries the configured code filter.
+    app.start_search_index();
+    let effects = app.take_pending_effects();
+    let request_id = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::BuildSearch { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("startup queues a search build");
+    app.start_search_index();
+    assert!(
+        app.take_pending_effects().is_empty(),
+        "a second eager start does not queue another build"
+    );
+    app.update(Msg::SearchLoaded {
+        snapshot: Snapshot::scan(dir.path()),
+        request_id,
+    });
+
+    // First open is immediate: no scan, no pending state, full body results.
+    assert!(open_search_loading(&mut app).is_empty());
+    let search = app.search.as_ref().unwrap();
+    assert!(!search.body_pending);
+    type_text(&mut app, "needle");
+    assert_eq!(app.search.as_ref().unwrap().results.len(), 2);
+
+    // Closing keeps the snapshot and reopening does no work.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.search_index.is_some());
+    assert!(open_search_loading(&mut app).is_empty());
+    assert!(!app.search.as_ref().unwrap().body_pending);
+    type_text(&mut app, "needle");
+    assert_eq!(app.search.as_ref().unwrap().results.len(), 2);
+    press(&mut app, KeyCode::Esc);
+
+    // Watcher changes update the retained snapshot while search is closed.
+    fs::write(
+        dir.path().join("alpha.md"),
+        "# Alpha\n\nreplacement token\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("gamma.md"), "# Gamma\n\nnew note token\n").unwrap();
+    app.update(Msg::VaultChanged {
+        paths: vec![dir.path().join("alpha.md"), dir.path().join("gamma.md")],
+        rescan: false,
+    });
+    open_search_loading(&mut app);
+    type_text(&mut app, "token");
+    let results = &app.search.as_ref().unwrap().results;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|result| result.path == "alpha.md"));
+    assert!(results.iter().any(|result| result.path == "gamma.md"));
+    assert!(!results.iter().any(|result| result.path == "beta.md"));
+    press(&mut app, KeyCode::Esc);
+
+    // Changes reported while search is open are applied when it closes.
+    open_search_loading(&mut app);
+    fs::write(
+        dir.path().join("beta.md"),
+        "# Beta\n\nfresh while-open token\n",
+    )
+    .unwrap();
+    app.update(Msg::VaultChanged {
+        paths: vec![dir.path().join("beta.md")],
+        rescan: false,
+    });
+    press(&mut app, KeyCode::Esc);
+    open_search_loading(&mut app);
+    type_text(&mut app, "while-open");
+    let results = &app.search.as_ref().unwrap().results;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, "beta.md");
+    press(&mut app, KeyCode::Esc);
+
+    // Removing a note drops it without a full rescan.
+    fs::remove_file(dir.path().join("gamma.md")).unwrap();
+    app.update(Msg::VaultChanged {
+        paths: vec![dir.path().join("gamma.md")],
+        rescan: false,
+    });
+    open_search_loading(&mut app);
+    type_text(&mut app, "token");
+    let results = &app.search.as_ref().unwrap().results;
+    assert_eq!(results.len(), 2);
+    assert!(!results.iter().any(|result| result.path == "gamma.md"));
+    press(&mut app, KeyCode::Esc);
+
+    // A directory change keeps the old snapshot usable and queues a rebuild.
+    let effects = app.update(Msg::VaultChanged {
+        paths: vec![dir.path().to_path_buf()],
+        rescan: false,
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::BuildSearch { .. })),
+        "directory reports schedule a background rescan"
+    );
+    assert!(open_search_loading(&mut app).is_empty());
+    assert!(
+        !app.search.as_ref().unwrap().body_pending,
+        "the retained snapshot stays usable while the rescan runs"
+    );
+}
+
+#[test]
+fn eager_search_index_uses_configured_code_extensions_and_editor_exit_refreshes() {
+    let dir = vault(&[
+        ("main.rs", "fn code_body() {}\n"),
+        ("note.md", "# Note\n\ntext needle\n"),
+    ]);
+    let filter = CodeExtensions::parse(["rs"]);
+    let mut app = app_for_code(dir.path(), &filter);
+    app.start_search_index();
+    let request_id = app
+        .take_pending_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::BuildSearch {
+                code, request_id, ..
+            } => {
+                assert_eq!(code, filter);
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("startup search build");
+    app.update(Msg::SearchLoaded {
+        snapshot: Snapshot::scan_with(dir.path(), &filter),
+        request_id,
+    });
+
+    open_search_loading(&mut app);
+    assert!(!app.search.as_ref().unwrap().body_pending);
+    type_text(&mut app, "main.rs");
+    assert_eq!(app.search.as_ref().unwrap().results.len(), 1);
+    assert!(app.search.as_ref().unwrap().results[0].is_code);
+    press(&mut app, KeyCode::Esc);
+
+    // Editor exit force-refreshes one file without waiting for the watcher.
+    fs::write(dir.path().join("note.md"), "# Note\n\nedited needle\n").unwrap();
+    app.apply_editor_exit(&dir.path().join("note.md"));
+    open_search_loading(&mut app);
+    type_text(&mut app, "edited");
+    let results = &app.search.as_ref().unwrap().results;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, "note.md");
 }
 
 #[test]
