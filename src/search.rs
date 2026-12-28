@@ -130,6 +130,10 @@ pub struct SearchResult {
     /// Note title (first H1, else filename stem); for code files, the
     /// filename with its extension.
     pub title: String,
+    /// Byte range of the matched query in `title`, when the title matched.
+    pub title_match: Option<Range<usize>>,
+    /// Byte range of the matched query in `path`, when the path matched.
+    pub path_match: Option<Range<usize>>,
     /// Whether this result is a code file matched by filename only.
     pub is_code: bool,
     /// Sanitised one-line snippet with the matched range when applicable.
@@ -182,6 +186,8 @@ struct Candidate<'a> {
     score: usize,
     occurrences: usize,
     title_path_len: usize,
+    title_match: Option<Range<usize>>,
+    path_match: Option<Range<usize>>,
     best_hit: BestHit,
     snippet: Snippet,
 }
@@ -413,6 +419,8 @@ impl Snapshot {
                 relative: candidate.note.relative.clone(),
                 path: candidate.note.path.clone(),
                 title: candidate.note.title.clone(),
+                title_match: candidate.title_match,
+                path_match: candidate.path_match,
                 is_code: candidate.note.is_code,
                 snippet: candidate.snippet,
                 best_hit: candidate.best_hit,
@@ -428,10 +436,16 @@ fn score_note<'a>(
     finder: &Finder<'_>,
 ) -> Option<Candidate<'a>> {
     let title_hit = finder.find(note.title_norm.as_bytes()).is_some();
+    let title_match = title_hit
+        .then(|| find_original_match(&note.title, needle))
+        .flatten();
 
     // Code files match their filename only: the parent folders in the path
     // must not surface them, and there is no body text to search.
     let path_hit = !note.is_code && finder.find(note.path_norm.as_bytes()).is_some();
+    let path_match = path_hit
+        .then(|| find_original_match(&note.path, needle))
+        .flatten();
 
     let mut heading_hits = 0usize;
     let mut best_heading: Option<(String, usize)> = None;
@@ -524,6 +538,8 @@ fn score_note<'a>(
         score,
         occurrences,
         title_path_len: note.title.chars().count() + note.path.chars().count(),
+        title_match,
+        path_match,
         best_hit,
         snippet,
     })
@@ -634,6 +650,24 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 /// The mapping is built per grapheme cluster so NFC/lowercase changes still
 /// point back at the original characters for highlighting.
 fn find_original_match(text: &str, needle: &str) -> Option<Range<usize>> {
+    // Fast path for ASCII titles, paths, and snippets: lowercase normalization
+    // preserves byte offsets and matches can be found without per-grapheme
+    // normalization allocations.
+    if !needle.is_empty() && text.is_ascii() {
+        if !needle.is_ascii() {
+            return None;
+        }
+        let haystack = text.as_bytes();
+        let needle = needle.as_bytes();
+        if needle.len() > haystack.len() {
+            return None;
+        }
+        return haystack
+            .windows(needle.len())
+            .position(|window| window.eq_ignore_ascii_case(needle))
+            .map(|start| start..start + needle.len());
+    }
+
     let mut normalized = String::new();
     let mut chunks: Vec<(usize, usize, usize, usize)> = Vec::new();
     for (orig_start, grapheme) in text.grapheme_indices(true) {
@@ -1028,6 +1062,17 @@ mod tests {
                 .all(|r| r.title != "Getting Started")
         );
         assert_eq!(titles(&snapshot.search("cafe")), ["Cafe"]);
+    }
+
+    #[test]
+    fn original_match_ranges_handle_ascii_case_and_unicode() {
+        assert_eq!(
+            find_original_match("Archive/Notes.md", "notes"),
+            Some(8..13)
+        );
+        assert_eq!(find_original_match("Program.RS", "program"), Some(0..7));
+        assert_eq!(find_original_match("plain", "café"), None);
+        assert_eq!(find_original_match("CAFÉ notes", "café"), Some(0..5));
     }
 
     #[test]

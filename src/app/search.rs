@@ -558,6 +558,8 @@ mod tests {
                 relative: std::path::PathBuf::from(format!("{index}.md")),
                 path: format!("{index}.md"),
                 title: format!("{index}"),
+                title_match: None,
+                path_match: None,
                 is_code: false,
                 snippet: Default::default(),
                 best_hit: BestHit::Title,
