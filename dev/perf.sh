@@ -40,7 +40,7 @@ set -euo pipefail
 
 # Bump on methodology changes (seeding, sampling, defaults). Recorded in
 # dev/perf.log so runs before/after a change are not compared blindly.
-PERF_SCRIPT_VERSION="1.0.0"
+PERF_SCRIPT_VERSION="1.0.1"
 
 DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$DEV_DIR")"
@@ -188,8 +188,18 @@ class DriverError(Exception):
 
 def child_env():
     env = os.environ.copy()
-    env.pop("ZELLIJ", None)
-    env.pop("ZELLIJ_SESSION_NAME", None)
+    # The child runs in a bare pty, not inside the caller's terminal or
+    # multiplexer. Clear inherited identity hints so startup capability
+    # probing does not take a tmux/Zellij code path and race over stdin.
+    for key in (
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "TMUX",
+        "TMUX_PANE",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+    ):
+        env.pop(key, None)
     env["TERM"] = "xterm-256color"
     return env
 
