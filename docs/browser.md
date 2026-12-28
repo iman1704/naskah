@@ -9,13 +9,16 @@ Provides the directory listing behind Naskah's note browser. Given a directory p
 ## What it handles
 
 - Lists immediate children of one directory (no recursion for the entries themselves).
-- Includes subdirectories and `*.md` files only (extension match is case-insensitive, so `.MD` counts).
+- Includes subdirectories and `*.md` files always (extension match is case-insensitive, so `.MD` counts). With a `CodeExtensions` filter passed to `list_with`, non-markdown regular files whose extension is allowed are also listed as code files; `list(dir)` keeps the markdown-only default.
 - Skips hidden entries (names starting with `.`).
 - Follows symlinks to decide whether an entry is a directory; dangling symlinks are skipped. Entries whose metadata cannot be read are also skipped.
-- Sorts output with directories first, then files. Each group is ordered case-insensitively by name, with the exact name as a deterministic tie-breaker.
+- Sorts output in the rendered section order — folders, then notes, then code files — so linear cursor (`j`/`k`) movement in the app follows the on-screen FOLDERS / NOTES / CODE order. Within each kind group, entries are ordered case-insensitively by name, with the exact name as a deterministic tie-breaker.
 - Collects each entry's modification time for the relative date labels.
-- For every directory entry, computes `preview`: the most recently modified markdown note anywhere below that folder. The walk uses the same visibility rules (case-insensitive `*.md`, hidden names skipped, unreadable entries and subtrees ignored), follows directory symlinks with a canonical-path visited guard so loops terminate, and skips notes with no reported modification time. Ties go to the lexicographically smaller path. A folder with no markdown notes below it has `preview: None`.
-- For every directory entry, also records `children`: counts of the folder's direct, visible children, split into folders and markdown notes. Counts are not recursive and use the same visibility rules as the listing. A folder that cannot be read reports zero counts.
+- `list` is shallow: folder entries come back with `preview: None` and `children: None`. Folder decoration is computed separately by `folder_scan(path)`, which the event loop runs in the background (see `src/app`); results are merged into the listing when they land.
+- `folder_scan` computes `preview` for one folder: the most recently modified markdown note anywhere below that folder. The walk stays markdown-only even when code files are enabled (case-insensitive `*.md`, hidden names skipped, unreadable entries and subtrees ignored), follows directory symlinks with a canonical-path visited guard so loops terminate, and skips notes with no reported modification time. Ties go to the lexicographically smaller path. A folder with no markdown notes below it has `preview: None`.
+- `folder_scan` also records `children`: counts of the folder's direct, visible children, split into folders and markdown notes. Counts are not recursive, stay markdown-only (code files are not counted), and use the same visibility rules as the listing. A folder that cannot be read reports zero counts.
+- `CodeExtensions` parses the config allowlist: case-insensitive extensions with an optional leading dot, or `"*"` to allow every visible non-markdown file. An empty allowlist (`CodeExtensions::markdown_only()`) keeps the markdown-only default; markdown files never match the filter because they are always notes.
+- `CodeExtensions` also carries the `code_extensions_exclude` denylist (`parse_with_exclusions`): an excluded extension — or `"*"` — is never allowed, even when the allowlist admits it explicitly or via `"*"`. The denylist only subtracts, so exclusions alone stay markdown-only. Files without an extension are hidden only by an excluded `"*"`.
 
 ## What it does not handle
 
@@ -34,6 +37,18 @@ Provides the directory listing behind Naskah's note browser. Given a directory p
 ## Public API
 
 ```rust
+pub struct CodeExtensions { /* private */ }
+
+impl CodeExtensions {
+    pub fn parse<I, S>(extensions: I) -> Self;
+    pub fn parse_with_exclusions<I, S, J, T>(allow: I, exclude: J) -> Self;
+    pub fn markdown_only() -> Self;
+    pub fn is_markdown_only(&self) -> bool;
+    pub fn allows(&self, name: &OsStr) -> bool;
+}
+
+pub enum EntryKind { Folder, Note, Code }
+
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
@@ -41,6 +56,12 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub preview: Option<NotePreview>,
     pub children: Option<ChildCounts>,
+}
+
+impl Entry {
+    pub fn kind(&self) -> EntryKind;
+    pub fn is_note(&self) -> bool;
+    pub fn is_code(&self) -> bool;
 }
 
 pub struct NotePreview {
@@ -58,20 +79,27 @@ pub enum BrowserError {
 }
 
 pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError>;
+pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, BrowserError>;
+
+pub struct FolderScan { pub preview: Option<NotePreview>, pub children: ChildCounts }
+pub fn folder_scan(dir: &Path) -> FolderScan;
 ```
 
 - `Entry` is one browsable item. `path` is the full joined path (`dir.join(name)`); `is_dir` is true for directories (including symlinks to directories).
 - `name` is lossy for display. `path` keeps the original bytes for filesystem operations.
-- `list(dir)` returns the sorted, filtered entries for `dir`. It returns a `BrowserError` if `dir` cannot be read (for example, it does not exist).
+- `list(dir)` returns the sorted, filtered entries for `dir` using the markdown-only default filter; `list_with(dir, code)` also lists non-markdown files allowed by `code`. Both return a `BrowserError` if `dir` cannot be read (for example, it does not exist).
+- `Entry::kind()` classifies folders, markdown notes (`is_note()`), and visible non-markdown files (`is_code()`) from the entry name/`is_dir`; `Entry` keeps its existing fields so existing constructions stay valid.
 - `modified` is `None` when the filesystem does not report a modification time.
-- `preview` is `None` for notes and for folders whose subtree has no readable markdown note with a modification time. `title` is the note's filename stem without `.md`.
-- `children` is `Some` for folders and `None` for notes.
+- `preview` is `None` for notes, code files, and, from `list`, for folders (decorate with `folder_scan`). `title` is the note's filename stem without `.md`.
+- `children` is `Some` for folders once scanned and `None` for non-folders and unscanned folders.
 
 ## Example
 
 ```rust
 let entries = browser::list(Path::new("/Users/me/notes"))?;
-for entry in entries {
-    // entry.name, entry.path, entry.is_dir, entry.modified, entry.preview, entry.children
+let code = CodeExtensions::parse(["py", "rs", ".toml"]);
+let with_code = browser::list_with(Path::new("/Users/me/notes"), &code)?;
+for entry in with_code {
+    // entry.name, entry.path, entry.kind(), entry.modified, entry.preview, entry.children
 }
 ```

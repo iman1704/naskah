@@ -4,7 +4,7 @@ Source: `src/app/mod.rs`, `src/app/message.rs`, `src/app/update.rs`, `src/app/se
 
 ## Purpose
 
-Owns the browser's and reader's UI state and turns input into state changes or effects. Rendering lives in `src/ui`; directory reads are requested through effects and executed by the event loop, while a note is read and rendered synchronously by `src/reader`.
+Owns the browser's, reader's, and code viewer's UI state and turns input into state changes or effects. Rendering lives in `src/ui`; directory reads are requested through effects and executed by the event loop, while a note is read and rendered synchronously by `src/reader` and a code/text file is read and highlighted synchronously by `src/code`. Index builds, search scans, visible-note metadata, and folder scans are background loads requested as effects and merged when their results arrive, so startup draws the first frame without walking the vault.
 
 ## What it handles
 
@@ -12,48 +12,51 @@ Owns the browser's and reader's UI state and turns input into state changes or e
 - The active UI color `Theme` (built-in by default; the binary assigns the theme loaded with the config). Renderers borrow it from `App`; the app itself never reloads or picks themes.
 - The open reader and its rendered markdown: `enter` on a note reads and renders it with the active theme's reader and syntax colors, `h`/`l` and left/right move through reader history (previous falls back to the browser at the oldest note, next is a no-op at the newest), `q`/`esc` return to the browser with the cursor and selection unchanged, and `j`/`k`, `PageDown`/`PageUp`, and `g`/`G` scroll the rendered note. `open` receives the shared Kitty image picker so block images render as terminal graphics where supported; under Zellij the reader opens in painter mode instead (see `docs/zellij_images.md`). Both modes prefetch through the app's `ImageStore` and refresh the open reader when images finish loading.
 - Reader live reload: `Msg::NoteChanged` calls `apply_note_changed`, which reloads the open note through `Reader::reload_if_changed` (skipping a duplicate report when the file stamp matches the last load) and re-renders it at the reading ratio; the link index is already refreshed by `Msg::VaultChanged` (or `apply_editor_exit`). Reports for other paths are ignored, and a note that can no longer be read closes the reader with the failure in the browser message row. Watch and editor failures stay visible in the reader help row; a shown `error` clears on the next non-quit reader key while `watcher_error` stays until the next successful refresh.
-- Link index and navigation: `App` owns a `links::NoteIndex` scanned for the vault root (with the `wikilinks` setting) at startup and whenever `set_wikilinks`/`rebuild_index` runs; the recursive vault watcher keeps the index current while running, and opening a note does not walk the vault. `Msg::VaultChanged { paths, rescan }` applies the coalesced recursive-vault watcher batch through `apply_vault_changed`: only reported markdown files are re-extracted, non-markdown files are ignored, a batch that needs reconciliation triggers at most one fast-path rescan, and a path-less event asks for the full fast-path rescan. Resolution is on demand from the current entries, so updating one entry re-resolves every affected outlink without touching other notes. In the reader, digits start and extend a pending link number, Backspace edits it, Esc cancels, Enter follows it, and any other key cancels entry then runs normally. The help-row preview comes from `resolve(ordinal)` with unresolved/ambiguous/heading-not-found state suffixes. Resolved links open the target in the same reader after pushing the current note and scroll onto `reader_history` and clear `reader_forward_history`; same-note anchors scroll to the heading; external links emit `Effect::OpenExternal`; unresolved links ask `create note? (y/N)` and create a blank note through `create_from_unresolved`; ambiguous links open a numbered chooser; a missing heading opens the note at the top with a `heading not found` notice. `h`/Left and `l`/Right move through history; previous at the oldest entry leaves the reader. Chooser and create-confirmation keys are handled before normal reader keys.
-- Reader editing: `e` in the reader emits `Effect::OpenEditor` for the open note; the event loop refreshes the listing and calls `apply_editor_exit`, which force-reindexes the edited file with `NoteIndex::reindex_file` (without waiting for the watcher) and re-renders the reader if it still shows that note. The watcher batch from the same save finds the index and reader stamps already current, so it does not re-parse or re-render the note.
+- Code viewer: `enter` on a file entry dispatches by kind — markdown notes open in the reader, code/text entries open in the read-only `CodeViewer` — while folders emit `Effect::LoadDirectory`. Opening reads synchronously with `CodeViewer::open(path, code::content_height(terminal_height), theme)`; binary, non-UTF-8, unreadable, over-2-MiB, or over-100k-line files stay in the browser with the error in the message row and leave the cursor and listing untouched. The viewer supports `j`/`Down`, `k`/`Up`, `PageDown`/`PageUp`, `g`/`Home`, `G`/`End`, `e` (emit `Effect::OpenEditor` for the open file), `q`/`Esc`/`h`/`Left` (close back to the browser with the cursor unchanged), and Ctrl-C quit; digits and `t` are ignored, and code files never enter reader history, link state, or the link index; search includes their filenames when `App::code_extensions` allows them. The watcher keeps a file watch on the open code path through the same mechanism as the reader; `Msg::NoteChanged` reloads the viewer through `reload_if_changed`, preserving the scroll position and keeping the last good content with the error in the help row if a reload fails. `apply_editor_exit` reloads the open code file for `e` round-trips without reindexing it into the link index. Resizing updates the viewer viewport without reflowing lines.
+- Link index and navigation: `App` owns a `links::NoteIndex` built for the vault root (with the `wikilinks` setting) by a background scan (`Effect::BuildIndex` -> `Msg::IndexLoaded`) queued at startup and whenever `set_wikilinks` changes the setting; until the first scan lands, link actions report the index is still loading and opening a note extracts that one note on demand; the recursive vault watcher keeps the index current while running, and opening a note does not walk the vault. `Msg::VaultChanged { paths, rescan }` applies the coalesced recursive-vault watcher batch through `apply_vault_changed`: only reported markdown files are re-extracted, non-markdown files are ignored, a batch that needs reconciliation triggers at most one fast-path rescan, and a path-less event asks for the full fast-path rescan. Resolution is on demand from the current entries, so updating one entry re-resolves every affected outlink without touching other notes. In the reader, digits start and extend a pending link number, Backspace edits it, Esc cancels, Enter follows it, and any other key cancels entry then runs normally. The help-row preview comes from `resolve(ordinal)` with unresolved/ambiguous/heading-not-found state suffixes. Resolved links open the target in the same reader after pushing the current note and scroll onto `reader_history` and clear `reader_forward_history`; same-note anchors scroll to the heading; external links emit `Effect::OpenExternal`; unresolved links ask `create note? (y/N)` and create a blank note through `create_from_unresolved`; ambiguous links open a numbered chooser; a missing heading opens the note at the top with a `heading not found` notice. `h`/Left and `l`/Right move through history; previous at the oldest entry leaves the reader. Chooser and create-confirmation keys are handled before normal reader keys.
+- Reader editing: `e` in the reader emits `Effect::OpenEditor` for the open note; the event loop refreshes the listing and calls `apply_editor_exit`, which force-reindexes the edited file with `NoteIndex::reindex_file` (without waiting for the watcher) and re-renders the reader if it still shows that note. The watcher batch from the same save finds the index and reader stamps already current, so it does not re-parse or re-render the note. `e` in the code viewer follows the same editor round-trip, but reloads/highlights the code file at the same scroll position and never adds it to the link index.
 - Image completions: `refresh_reader_images` asks the open reader to re-render after background loads. The event loop drains a batch of completions and calls it once, then redraws; a render failure closes the reader and reports in the browser message row.
 - Read or render failures stay in the browser and appear in the message row. Ctrl-C still quits while the reader is open.
 - History view: `t` while browsing opens a full-screen, read-only commit history for the vault root and emits `Effect::LoadHistory`. The history state is `Loading`, `Ready(Vec<Commit>)`, `Empty`, or `Error(String)`; `Msg::HistoryLoaded` and `Msg::HistoryLoadFailed` fill it. `j`/`k`/arrows move by commit, `PageDown`/`PageUp` move through rendered lines, `g`/`Home` and `G`/`End` jump to newest/oldest, `Enter`/`Space` toggle the cursor commit, `Right`/`l` expand and `Left`/`h` collapse, `t`/`Esc`/`q` close, and Ctrl-C quits. Expansion only applies to commits with a body; each commit expands independently. Scrolling is tracked in rendered lines (wrapped bodies and blank lines included), and movement, paging, expansion, collapse, and resize keep the cursor commit visible. Reopening starts a fresh load with every row collapsed. While history is open, all other browser keys do nothing and the browser state is preserved untouched so closing restores it exactly. History is not opened from the reader.
-- Search view: `/` while browsing (committing an active visual range first) synchronously reads the vault into a process-local `search::Snapshot` and opens a full-screen search. Query editing reuses the footer prompt's byte-cursor model: printable keys insert characters (including `j`, `k`, `q`, `t`, and `g`), Backspace/Delete remove, and Left/Right/Home/End move the query cursor. Any query change re-scores the snapshot in memory and resets the result cursor to the first hit; no files are re-read while typing. Down/Up and PageDown/PageUp move by result, movement and resize keep the cursor visible, Enter opens the cursor hit in the reader with a fresh reader history and scrolls to its best hit (heading with duplicate occurrence, matching body line, or top for title/path/description), and Esc closes search leaving the browser exactly as it was. Ctrl-C still quits. `/` does nothing in the reader, history view, help overlay, prompt, or confirmation, and closing search drops the snapshot. Search is not opened while another screen or prompt owns the keys.
+- Search view: `/` while browsing (committing an active visual range first) opens a full-screen search immediately with no synchronous filesystem scan and emits `Effect::BuildSearch { root, code, request_id }` with `App::code_extensions`. On open, if `App.index_ready`, the initial metadata-only snapshot is built with `search::Snapshot::from_index(&App.index)` (zero disk I/O; bodies empty, code entries absent); otherwise `Snapshot::empty()` is used. The event loop runs the full `search::Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search` thread (not the shared FIFO background worker, so it does not queue behind the startup link-index build) and delivers `Msg::SearchLoaded { snapshot, request_id }`; code results appear once that scan replaces the metadata snapshot. Code files match by filename only, with no body text. While the body scan is pending `SearchView::body_pending` is true and title/path/heading/description queries return results immediately from metadata; if `Msg::IndexLoaded` lands while search is open and bodies are still pending, the metadata snapshot is refreshed from the index. `Msg::SearchLoaded` replaces the snapshot only when its `request_id` matches the open view, and stale ids are ignored even after Esc and reopening; on replacement the result cursor stays on the same selected result by relative path when it still matches, otherwise it falls back to the first result or empty as normal. Query editing reuses the footer prompt's byte-cursor model: printable keys insert characters (including `j`, `k`, `q`, `t`, and `g`; Ctrl/Alt/Cmd chords never type), Backspace/Delete remove, Left/Right/Home/End move by character or to the line edges, and macOS/readline-style cursor hotkeys work too (Option+Left/Right or Ctrl+Left/Right or Alt+b/f move by word, Cmd+Left/Right, Cmd+Up/Down, or Ctrl+A/E jump to the query edges, Option/Ctrl+Backspace, Ctrl+W, or Option+Backspace delete a word backward, Option/Ctrl+Delete or Alt+d delete a word forward, Cmd+Backspace or Ctrl+U delete to the start, and Cmd+Delete or Ctrl+K delete to the end). Any query change re-scores the current snapshot in memory and resets the result cursor to the first hit; no files are re-read while typing. Down/Up and PageDown/PageUp move by result, movement and resize keep the cursor visible, Enter opens the cursor note hit in the reader with a fresh reader history and scrolls to its best hit (heading with duplicate occurrence, matching body line, or top for title/path/description), while a code hit closes search and opens the code viewer at the top (open errors stay in the browser message row), and Esc closes search leaving the browser exactly as it was and dropping the snapshot. Search has no live watcher updates. Ctrl-C still quits. `/` does nothing in the reader, history view, help overlay, prompt, or confirmation. Search is not opened while another screen or prompt owns the keys.
 - Multi-selection: `Space` toggles the cursor entry; `v` starts a Vim-style range at the cursor that `j`/`k` extend, and a second `v` commits the range. `Space` is ignored while a visual range is active.
 - The internal clipboard: `y` copies and `x` cuts the effective selection, which falls back to the cursor entry when nothing is selected. The clipboard survives navigation; `y`/`x` leave the selection intact until paste or `esc`.
 - Copy/cut status messages (`copied <name>`, `cut <name>`, `<n> items`) and the `nothing selected` status for an empty listing.
-- The new note (`a`), new folder (`A`), and rename (`R`) prompts in the footer context row, with typing, arrow/Home/End movement, Backspace/Delete, prefilled rename names, `.md` handling, validation errors under the header, and `esc` cancel.
+- The new note (`a`), new folder (`A`), and rename (`R`) prompts in the footer context row, with typing, arrow/Home/End movement, the same word/line cursor and delete hotkeys as search (Option/Ctrl chords, Cmd+Left/Right/Backspace/Delete, Ctrl+A/E/U/K/W, Alt+b/f/d), Backspace/Delete, prefilled rename names, `.md` handling, validation errors under the header, and `esc` cancel.
 - Paste (`p`): copies or moves every clipboard entry into the current directory, drops missing sources, keeps copy entries for repeated pastes, removes moved cut entries, continues after failures with `<verb> <n> of <m> items: <error>` summaries, then refreshes and reselects the last pasted entry.
 - Trash (`d`) with a `Trash "name"? (y/N)` confirmation: moves every confirmed entry to the flat XDG trash, continues after failures, refreshes onto the nearest remaining entry, and filters trashed paths out of the clipboard.
-- Rename follows the renamed path (and queued descendants) in the clipboard.
+- Rename follows the renamed path (and queued descendants) in the clipboard. Renaming a code file preserves its source extension like the `.md` rule for notes.
 - `esc` priority: an open prompt or trash confirmation cancels first, then the help overlay closes, and otherwise one press clears visual mode, all selections, and the clipboard.
 - Any non-visual key commits the active visual range before running its action, so ranges never leak into unrelated behavior. Rename, edit, and open always use the cursor entry.
-- The row model: `FOLDERS` and `NOTES` labels, one blank gap between groups, and entry rows. Cursor and scroll positions are tracked in rendered rows, so labels and the gap are accounted for.
-- Note metadata cache: `note_meta` holds metadata for notes that have been visible in the list viewport. Whenever navigation, scrolling, resizing, a listing load, or a refresh can change the visible note rows, the app computes them from `rows()`, `scroll`, and `viewport` and loads them through `NoteMetaCache`; changed stamps are reread and unchanged ones are reused. Listing loads and refreshes prune cached paths that are no longer in the listing. Content-only saves reported by the watcher invalidate the changed note's cache entry and reload visible metadata through `refresh_changed_entries`. The cache is never read from `ui::draw`, which only calls its pure `cached` lookup.
+- The row model: `FOLDERS`, `NOTES`, and (when the visibility filter allows non-markdown files and any are present) `CODE` labels, one blank gap between non-empty groups, and entry rows. Cursor and scroll positions are tracked in rendered rows, so labels and the gap are accounted for.
+- Note metadata cache: `note_meta` holds metadata for markdown notes that have been visible in the list viewport; code files are never queued into it or invalidated as notes. Whenever navigation, scrolling, resizing, a listing load, or a refresh can change the visible note rows, the app queues the uncached ones (deduplicated via `meta_pending`) for a background load, which merges through `insert_loaded` when it lands; changed stamps are invalidated on refresh so fresh content reloads. Listing loads and refreshes prune cached paths that are no longer in the listing. Content-only saves reported by the watcher invalidate the changed note's cache entry and reload visible metadata through `refresh_changed_entries`. The cache is never read from `ui::draw`, which only calls its pure `cached` lookup. `note_count()` counts markdown notes only, not code files.
 - Navigation: `j`/down, `k`/up, `PageDown`/`PageUp`, `g`/`Home`, `G`/`End`, `h`/left/backspace for the parent, and `l`/right/enter to open.
-- Opening a folder returns `Effect::LoadDirectory`; opening a note loads it into the reader.
-- `e` opens the cursor note in the external editor via `Effect::OpenEditor` and is restricted to the cursor entry like rename. Folders and empty listings report a status instead.
+- Opening a folder returns `Effect::LoadDirectory`; opening a note loads it into the reader; opening a code/text entry loads it into the code viewer. `list_with` with the app's `CodeExtensions` drives all runtime directory listings, while the markdown-only default stays available for callers that want it.
+- `e` opens the cursor note or code file in the external editor via `Effect::OpenEditor` and is restricted to the cursor entry like rename. Folders and empty listings report a status instead.
 - Parent navigation stops at the configured notes root. Returning to a parent reselects the child directory it came from.
 - Directory listings loaded or failed by the event loop. Loading a new listing clears the selection and visual range but keeps the clipboard.
-- Live refresh: a `WatcherEvent` for the current directory returns `Effect::RefreshDirectory`. The watcher reports direct listing changes and any change below the current directory, including nested note saves, so folder previews update live without navigation. Content-only saves of notes in the current directory do not trigger a listing reload; `Msg::VaultChanged` calls `refresh_changed_entries` to update their modification time and invalidate cached metadata, so dates, descriptions, and word counts update live. `RefreshLoaded` reconciles the listing: the cursor stays on its entry (clamped when it is gone), surviving selections are kept, the active visual range commits first, and the clipboard, prompts, confirmation, help, status, and error state are left alone. Identical listings only update modification times and folder previews. Reports for other directories are stale and ignored.
+- Live refresh: a `WatcherEvent` for the current directory returns `Effect::RefreshDirectory`. The watcher reports direct listing changes and any change below the current directory, including nested note saves, so folder previews update live without navigation. Content-only saves of notes in the current directory do not trigger a listing reload; `Msg::VaultChanged` calls `refresh_changed_entries` to update their modification time and invalidate cached metadata, so dates, descriptions, and word counts update live. `RefreshLoaded` reconciles the listing: the cursor stays on its entry (clamped when it is gone), surviving selections are kept, the active visual range commits first, and the clipboard, prompts, confirmation, help, status, and error state are left alone. Identical listings only update modification times; already-scanned folder previews and children are preserved, and a nested vault change clears the affected folder's preview so it rescans in the background. Reports for other directories are stale and ignored.
 - Failed refreshes keep the last listing and show the failure in `watcher_error` (rendered in the message row). The next successful refresh or navigation clears it, so navigation doubles as a retry.
 - Resize handling: recomputes the visible list height and keeps the cursor row visible. When a note is open, the reader is reflowed to the new column width and clamped to the new viewport height; a reflow failure closes the reader and shows the error in the browser.
 - Help overlay state and message dismissal.
 
 ## What it does not handle
 
-- Reading directories. The event loop executes effects with `browser::list`.
+- Reading directories. The event loop executes listing effects with `browser::list_with` using `App::code_extensions`.
+- Reading or highlighting code/text files for the code viewer. That belongs to `src/code`; the app only stores the `CodeViewer` and routes keys/reloads.
 - Reading or rendering note bodies for the reader. That belongs to `src/reader`; note metadata reading lives behind `src/note_meta`'s cache.
 - Running git and parsing commit history. That belongs to `src/history`; the app only holds the loaded commits and view state.
 - Scanning the vault for search, normalising fields, weighted scoring, tie-breaks, and snippet selection. That belongs to `src/search`; the app owns only the interactive `SearchView` state.
 - Drawing either screen. That belongs to `src/ui`.
-- Running the external editor/opener or watching directories. The event loop owns the `watch` watcher, suspends the terminal around `editor::run`, and runs the configured link opener; the app only emits effects and reconciles results.
+- Running the external editor/opener, background scans, or watching directories. The event loop owns the `watch` watcher, runs `Effect::BuildSearch` scans on the dedicated search thread, suspends the terminal around `editor::run`, and runs the configured link opener; the app only emits effects and reconciles results.
 - Startup errors. The binary reports those to stderr.
 
 ## Dependencies
 
 - `std::path` — root, current directory, and reselection paths.
 - `crossterm` — `KeyCode`, `KeyEvent`, and modifiers.
-- `crate::browser` — `Entry` and `BrowserError`.
+- `crate::browser` — `Entry`, `EntryKind`, `CodeExtensions`, and `BrowserError`.
+- `crate::code` — reading, highlighting, scrolling, and reloading the open code file.
 - `crate::note_meta` — the parsed note metadata cache.
 - `crate::files` — synchronous create, rename, copy, move, and trash.
 - `crate::history` — commit data loaded by the event loop for the history view.
@@ -74,7 +77,7 @@ pub const SEARCH_CHROME_ROWS: u16 = 4;
 pub fn reading_width(width: u16) -> u16;
 pub fn reading_height(height: u16) -> usize;
 
-pub enum Section { Folders, Notes }
+pub enum Section { Folders, Notes, Code }
 pub enum ListRow { Section(Section), Gap, Entry(usize) }
 
 pub enum DateMode { Full, Short, None }
@@ -113,6 +116,8 @@ pub struct App {
     pub terminal_width: u16,
     pub terminal_height: u16,
     pub reader: Option<Reader>,
+    pub code_view: Option<CodeViewer>,
+    pub code_extensions: CodeExtensions,
     pub history: Option<HistoryView>,
     pub search: Option<SearchView>,
     pub index: NoteIndex,
@@ -140,6 +145,8 @@ pub struct App {
     pub theme: Theme,
     pub watcher_error: Option<String>,
     pub should_quit: bool,
+    pub index_ready: bool,
+    pub search_request: u64,
 }
 
 pub struct Clipboard {
@@ -218,6 +225,7 @@ pub enum Msg {
     RefreshFailed { error: String },
     HistoryLoaded { commits: Vec<Commit> },
     HistoryLoadFailed { error: String },
+    SearchLoaded { snapshot: Snapshot, request_id: u64 },
 }
 
 pub enum Effect {
@@ -226,6 +234,7 @@ pub enum Effect {
     OpenEditor { path: PathBuf },
     OpenExternal { url: String },
     LoadHistory { path: PathBuf },
+    BuildSearch { root: PathBuf, code: CodeExtensions, request_id: u64 },
 }
 
 impl HistoryView {
@@ -256,10 +265,14 @@ pub struct SearchView {
     pub scroll: usize,
     pub viewport: usize,
     pub width: u16,
+    pub request_id: u64,
+    pub body_pending: bool,
 }
 
 impl SearchView {
     pub fn new(snapshot: Snapshot, width: u16, height: u16) -> Self;
+    pub fn loading(snapshot: Snapshot, width: u16, height: u16, request_id: u64) -> Self;
+    pub fn replace_snapshot(&mut self, snapshot: Snapshot, body_pending: bool);
     pub fn resize(&mut self, width: u16, height: u16);
     pub fn is_hint(&self) -> bool;
     pub fn position(&self) -> (usize, usize);
@@ -267,8 +280,14 @@ impl SearchView {
     pub fn insert_char(&mut self, character: char);
     pub fn backspace(&mut self);
     pub fn delete(&mut self);
+    pub fn delete_word_backward(&mut self);
+    pub fn delete_word_forward(&mut self);
+    pub fn delete_to_start(&mut self);
+    pub fn delete_to_end(&mut self);
     pub fn move_query_left(&mut self);
     pub fn move_query_right(&mut self);
+    pub fn move_query_word_left(&mut self);
+    pub fn move_query_word_right(&mut self);
     pub fn query_home(&mut self);
     pub fn query_end(&mut self);
     pub fn move_cursor_by(&mut self, delta: isize);
@@ -285,25 +304,26 @@ pub struct LinkChooserView { pub title: String, pub choices: Vec<String> }
 ```
 
 - `cursor` indexes `entries`; `scroll` is the first rendered list row; `viewport` is the number of list rows available.
-- `SEARCH_CHROME_ROWS` is the search header, query row, footer rule, and help row count; `SearchView::viewport` is the body row height after subtracting it (`height.saturating_sub(4)`). `SearchView::cursor` indexes ranked `results`, while `query_cursor` is a byte offset kept on character boundaries by the prompt boundary helpers. Returning to the browser after search never changes `notes_dir`, `entries`, `cursor`, `scroll`, selections, clipboard, prompt/confirm state, status, or error state.
-- `CHROME_ROWS` is the header, message, footer rule, footer context, and help row count used by browser resize handling. `reading_width` and `reading_height` derive the centered reader column and content height.
+- `SEARCH_CHROME_ROWS` is the search header, query row, footer rule, and help row count; `SearchView::viewport` is the body row height after subtracting it (`height.saturating_sub(4)`). `SearchView::cursor` indexes ranked `results`, while `query_cursor` is a byte offset kept on character boundaries by the prompt boundary helpers. `SearchView::new` creates a ready view (`body_pending` false, `request_id` 0); `SearchView::loading` sets `body_pending` true for the given `request_id`; `replace_snapshot` swaps the snapshot, updates `body_pending`, re-scores, and preserves the cursor's selected result by relative path when still present. `App::search_request` is incremented on each open, and `Effect::BuildSearch` (carrying the `App::code_extensions` filter) is executed off the event loop with `Msg::SearchLoaded` carrying the same id; stale ids are ignored. Returning to the browser after search never changes `notes_dir`, `entries`, `cursor`, `scroll`, selections, clipboard, prompt/confirm state, status, or error state.
+- `CHROME_ROWS` is the header, message, footer rule, footer context, and help row count used by browser resize handling. `reading_width` and `reading_height` derive the centered reader column and content height; `code::content_height(height)` derives the code viewer body height (header, footer rule, help row subtracted). `Section::Code` is emitted only for `Entry::is_code()` entries and omitted when none are present.
 - `reader_history` / `reader_forward_history` are the back/forward reader navigation stacks (each a `ReaderPosition` path + scroll); following a new link pushes onto the back stack and clears the forward stack, and closing the reader discards both; `link_entry` holds digits while a number is pending, and `link_chooser`/`link_create` hold the two modal link flows. `link_notice` is the transient help-row message for invalid numbers and missing headings. `reader_link_view` builds the owned help text and chooser rows for the UI.
-- `reader` is `None` on the browser screen and holds the rendered note plus scroll state on the reader screen. `image_picker` is detected once at startup by the binary and shared by every opened note; `None` keeps the text fallback.
+- `reader` is `None` on the browser screen and holds the rendered note plus scroll state on the reader screen; `code_view` is `None` while browsing and holds the open code file's highlighted lines and scroll state on the code viewer screen (the reader and code viewer are never open together). `code_extensions` is the browser's combined code visibility allowlist/denylist filter set from config (`CodeExtensions::markdown_only()` in `App::new`); exclusions also apply to directory refreshes and filename search. `image_picker` is detected once at startup by the binary and shared by every opened note; `None` keeps the text fallback.
 - `images` is the process-wide image store (`ImageStore::shared()`), cloned into every opened reader. The event loop drains its completions, calls `refresh_reader_images` once per batch, and redraws.
-- File operations run synchronously inside `update`. `Effect::LoadDirectory` asks the event loop to call `browser::list` and feed the result back as a `Msg`, which clears the selection but keeps the clipboard.
+- File operations run synchronously inside `update`. `Effect::LoadDirectory` asks the event loop to call `browser::list_with` with `App::code_extensions` and feed the result back as a `Msg`, which clears the selection but keeps the clipboard.
 - `Effect::RefreshDirectory` reconciles instead of resetting: `apply_refresh` preserves the cursor and surviving selections, so external changes never steal the user's place. Reader state is independent and survives listing refreshes.
 - `Effect::LoadHistory { path }` runs the local read-only git log for the vault root and reports back through `HistoryLoaded` or `HistoryLoadFailed`. `HistoryView::lines` lays out one header line per commit plus wrapped body lines for expanded commits; `scroll` indexes that rendered line list and `width` drives wrapping. `subject_column(width)` is the shared subject/body alignment column (timeline gutter, date column, caret, and gaps), `timeline_visible(width)` hides the gutter on very narrow terminals, and `DateMode` selects the full, shortened, or dropped local date column.
-- `Msg::NoteChanged` calls `apply_note_changed`, which reloads the reader through `Reader::reload_if_changed` (skipping a duplicate for an unchanged file stamp) and keeps the scroll ratio; the note's index entry is already refreshed by `Msg::VaultChanged` or `apply_editor_exit`. `Msg::VaultChanged` applies coalesced watcher paths to the index through `apply_vault_changed` and refreshes current-directory entry metadata through `refresh_changed_entries`. `Effect::OpenEditor` refreshes the listing, force-reindexes the edited file, and then reloads the open note if it is still the reader target.
+- `Msg::NoteChanged` calls `apply_note_changed`, which reloads the open reader or code viewer through `reload_if_changed` (skipping a duplicate for an unchanged file stamp) and preserves position; a failed code reload keeps the last good lines and shows the error, while a failed note reload closes the reader. The target's index entry is already refreshed by `Msg::VaultChanged` or `apply_editor_exit`, and code paths are never indexed. `Msg::VaultChanged` applies coalesced watcher paths to the index through `apply_vault_changed` and refreshes current-directory entry metadata through `refresh_changed_entries`. `Effect::OpenEditor` refreshes the listing, force-reindexes the edited file when it is markdown, and then reloads the open note or code viewer if it still targets that path.
 
 ## Example
 
 ```rust
-let entries = browser::list(&config.notes_dir)?;
+let entries = browser::list_with(&config.notes_dir, &config.code_extensions)?;
 let mut app = App::new(config.notes_dir, entries);
+app.code_extensions = config.code_extensions;
 
 for effect in app.update(Msg::Key(key)) {
     if let Effect::LoadDirectory { path, reselect } = effect {
-        let entries = browser::list(&path)?;
+        let entries = browser::list_with(&path, &app.code_extensions)?;
         app.update(Msg::DirectoryLoaded { path, entries, reselect });
     }
 }

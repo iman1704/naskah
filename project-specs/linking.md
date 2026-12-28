@@ -227,10 +227,11 @@ the user-facing `[N]` is ordinal + 1.
 ```rust
 struct NoteIndex { notes: HashMap<RelativePath, IndexedNote> }
 struct IndexedNote {
-    headings: Vec<Heading>,      // text + slug
-    links: Vec<RawLink>,         // in document order; index == ordinal
-    title: String,               // H1 else stem
-    mtime: SystemTime, size: u64 // invalidation fast path
+    headings: Vec<Heading>,          // text + slug
+    links: Vec<RawLink>,             // in document order; index == ordinal
+    title: String,                   // H1 else stem
+    description: Option<String>,     // normalized front-matter description, reused by search
+    mtime: SystemTime, size: u64     // invalidation fast path
 }
 struct RawLink { kind, target: String, anchor: Option<String>, display: String, range: Range<usize> }
 enum ResolveState { Resolved(RelativePath), Unresolved, Ambiguous(Vec<RelativePath>), AnchorMissing(RelativePath), External }

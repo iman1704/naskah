@@ -1,0 +1,394 @@
+# Search
+
+> Decisions (2026-12-22): vault-wide search from the browser with `/`.
+> Live full-screen result list, one row per result, ranked by a weighted field
+> score. Body text comes from a throwaway snapshot; the link index is
+> unchanged. No in-note find in the reader in this MVP.
+>
+> Updated (2026-12-28): search opens immediately with a metadata-only
+> snapshot cloned from the link index (or an empty snapshot while the index
+> loads), while the full body scan runs in the background on a dedicated
+> search thread. Queries over metadata work while body text loads; stale
+> scans are ignored and the selected result is preserved when the full
+> snapshot arrives.
+>
+> Updated (2026-12-28): search also includes the visible code files allowed
+> by the browser's `code_extensions` allowlist after the
+> `code_extensions_exclude` denylist, matched by filename only (no body
+> text). The denylist wins over explicit allows and `"*"`; markdown notes
+> are unaffected. Code results score as the title at weight 100, use the
+> `</` row glyph, and `Enter` opens them in the code viewer at the top. They
+> appear when the background full scan replaces the metadata snapshot.
+
+## Summary
+
+Search is a way to jump to a note by its title, path, headings, front-matter
+description, or body text — or to a visible code file by its filename —
+without walking folders by hand. Pressing `/` in the browser opens a
+full-screen search view; results narrow live as the query is typed, best
+matches first. `Enter` opens the top-ranked hit at the place it matched
+(or the code viewer at the top for a code file). Closing search returns to
+the browser exactly as it was. Nothing in the view changes files.
+
+## Scope and source
+
+- **Vault-wide:** search every `*.md` under `notes_dir` (the browser `root`),
+  recursively, at any depth — not only the folder currently listed. The walk
+  uses the same visibility rules as the link index (`src/links/index.rs`):
+  case-insensitive `.md` extension, skip hidden entries (names starting with
+  `.`, which also covers `.git/`), follow directory symlinks with a
+  visited-path loop guard, skip dangling symlinks. When the combined
+  `code_extensions`/`code_extensions_exclude` filter allows code files (the
+  same `browser::CodeExtensions` value that drives the browser's `CODE`
+  section), the same walk also records those visible non-markdown files by
+  filename only. The allowlist is empty by default and supports `"*"`; the
+  denylist uses the same syntax and wins over explicit allows and `"*"`.
+  Exclusions never hide markdown notes. Code files are never read: their
+  bodies, headings, descriptions, and parent folders are not searched, and
+  binary or non-UTF-8 code files are still listable by name.
+- **Browser only:** `/` is handled in the normal browser state only. It is
+  not handled in the reader (no in-note find in this MVP), while a prompt,
+  confirmation, help overlay, or history view is open.
+- **Two-phase snapshot on open:** `/` opens the search view immediately with
+  no synchronous filesystem scan and emits
+  `Effect::BuildSearch { root, code, request_id }`, carrying
+  `App::code_extensions`. If the link index is ready, the initial
+  metadata-only snapshot is built from it
+  (`search::Snapshot::from_index(&App.index)`) with no disk I/O: title,
+  path, headings, front-matter description, and modification time are
+  cloned from `links::NoteIndex`, with empty bodies. Code entries are not
+  in the link index, so none appear in the metadata snapshot. If the index
+  is still loading, `Snapshot::empty()` is used; if `Msg::IndexLoaded`
+  arrives while search is open and body text is still pending, the metadata
+  snapshot is refreshed from the index. The event loop runs the full
+  `search::Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search`
+  thread — not the shared FIFO background worker, so it does not queue
+  behind the startup link-index build — and delivers
+  `Msg::SearchLoaded { snapshot, request_id }`. Each keystroke re-scores the
+  loaded snapshot in memory; no file is re-read while typing.
+- **Loading and stale requests:** while the body scan runs,
+  `SearchView::body_pending` is true. Title/path/heading/description queries
+  return results immediately from the metadata snapshot; body matches and
+  code filename results become available when the full snapshot arrives.
+  `Msg::SearchLoaded` replaces the snapshot
+  (`SearchView::replace_snapshot(snapshot, false)`) only if its `request_id`
+  matches the open view; stale results for older requests are ignored,
+  including after `Esc` and reopening. On replacement the result cursor
+  stays on the same selected result by relative path when it still matches,
+  otherwise it falls back to the first result or empty as normal. Closing
+  the view drops the snapshot.
+- **Stale while open:** edits made elsewhere while search is open appear
+  the next time it is opened. There is no live refresh and no watcher
+  change, and no live watcher updates to the search snapshot (the same
+  snapshot semantics as the history view).
+- **Unreadable files:** a note that cannot be read or is not valid UTF-8 is
+  skipped silently. A code file is listed by filename without being read;
+  opening it still reports the code viewer's error in the browser message
+  row. Search stays usable; there is no error screen.
+- **No search-specific configuration:** reuses the existing
+  `code_extensions` allowlist and `code_extensions_exclude` denylist, with
+  no new theme tokens or dependencies. (`unicode-normalization` and
+  `pulldown-cmark` are already used by the link index.)
+- **Scoring is synchronous; scanning is not:** query scoring on each
+  keystroke runs on the single-threaded event loop against the in-memory
+  snapshot. The full vault body scan runs off the event loop on the
+  dedicated search thread per open; there is no debouncing, no persistent
+  index, no SQLite, and no shared background worker for search. Linear
+  scans are the design; a few-thousand-note vault is the assumed scale.
+
+### What each snapshot note holds
+
+One read of the file produces all of it:
+
+- Vault-relative path and its filename stem.
+- Title and headings, from the link extraction (`links::extract`) run on
+  the same source — first H1 else stem, headings in document order.
+- The front-matter `description` string, parsed the same way the browser
+  list parses it (`note_meta`); `None` when absent or malformed.
+- Body text: the source with the front-matter block removed, stored as one
+  owned string (and matched line by line). Body text is plain source text,
+  markdown syntax included — search is grep-like, so code blocks, code
+  spans, link syntax, and raw URLs are all searchable text. The
+  front-matter block itself is not body text; only its `description` is
+  searched, as its own field, parsed from front matter by
+  `note_meta::parse_description` without a body word count. Other
+  front-matter keys and tags are not searched in this MVP.
+- Metadata-only snapshots built from the link index carry the same fields
+  above with body text empty until the full scan replaces them.
+- Modification time, for the recency tie-break.
+
+A code-file snapshot record is deliberately filename-only: it stores the
+vault-relative path, `is_code = true`, the filename with extension as the
+title, and the modification time, with empty headings, description, body,
+and snippet. No file contents are read.
+
+## Screen
+
+Search replaces the browser for the duration of the view, using the same
+full-screen chrome as history (header, body, footer rule, help row). Closing
+it returns to the browser with its directory, cursor, scroll position,
+selections, clipboard, and visual state unchanged.
+
+```
+Naskah  Search  ~/notes                       3 of 12 results
+/ witchcraft▌
+▌≡  Witchcraft notes   archive/witchcraft.md   …the old witchcraft trial…
+─────────────────────────────────────────────────────────────────────
+↑/↓ move · PgDn/PgUp page · Enter open · Esc back
+```
+
+- **Header:** brand, `Search`, the home-shortened vault path, and a
+  right-aligned result count. With a non-empty query it reads
+  `<cursor> of <total> results` (one-based cursor over matching notes);
+  with an empty query it is absorbed into the hint state below.
+- **Query row:** `/ ` followed by the query text and a block cursor. While
+  the query is empty, a muted hint is shown instead:
+  `type to search titles, paths, filenames and text`.
+- **Result rows:** one row per matching note or code file — cursor rail
+  (`▌`) and tinted band on the cursor row (browser/history style). Note
+  rows show the `≡` note glyph, the note **title**, the vault-relative path
+  in muted text, and a one-line snippet (below). Code rows show the
+  two-cell `</` glyph (`▌</ ` on the cursor row, `</  ` otherwise, keeping
+  titles aligned), the filename with extension, the muted vault-relative
+  path, and no body snippet. There is no result cap; the list scrolls like
+  history.
+- **Snippet:** the best hit's text (see Ranking), on one line: whitespace
+  collapsed to single spaces, control characters removed so note text
+  cannot emit terminal control sequences (history precedent), and clipped
+  with `…` to the remaining row width. When the snippet is clipped around
+  a match, keep the match visible with a leading `…` when the start is cut.
+  The matched substring inside the snippet is drawn in the accent style;
+  the snippet text itself shows the match, so colour is never the only cue.
+  A title/path-only hit shows the note's first body line as context, or no
+  snippet when the note has no body lines.
+- **States:**
+  - *Hint:* empty or whitespace-only query — no rows, the query-row hint.
+  - *Ready:* the ranked rows for the current query.
+  - *Loading body text:* while `SearchView::body_pending` is true, metadata
+    queries still show results immediately; a non-empty query with no
+    current results shows `searching vault…` instead of a false no-results
+    message, and the help row appends ` · indexing vault…`.
+  - *No results:* `no matches "<query>"` in the body once the full snapshot
+    is loaded.
+  - *Empty vault:* the no-results line for any query once loading finishes;
+    the hint line before typing. (No separate state is needed.)
+- **Narrow terminals:** drop columns before truncating, in this order:
+  snippet, then path, then the title (truncated with `…`). The query row
+  truncates the query from the left so the cursor stays visible. The layout
+  must not panic at zero or very small sizes. Exact width gates are set
+  during implementation, following history's named-gate style; the drop
+  order is the requirement.
+
+## Interactions
+
+The view is opened with `/` while browsing. Everywhere else the view is
+open, printable keys type into the query — this view has no single-letter
+commands of its own.
+
+| Key | Action |
+|---|---|
+| Printable character | Insert at the query cursor (including `j`, `k`, `g`, `G`, `q`, `t`) |
+| `Backspace` / `Delete` | Delete before / at the query cursor |
+| `Option/Ctrl+Backspace`, `Ctrl+W`, `Cmd+Backspace`, `Ctrl+U` | Delete word backward / to line start |
+| `Option/Ctrl+Delete`, `Alt+d`, `Cmd+Delete`, `Ctrl+K` | Delete word forward / to line end |
+| `Left` / `Right` | Move the query cursor by character |
+| `Option/Ctrl+Left/Right`, `Alt+b`/`Alt+f` | Move the query cursor by word |
+| `Home` / `End`, `Cmd+Left/Right/Up/Down`, `Ctrl+A`/`Ctrl+E` | Query cursor to start / end |
+| `Down` / `Up` | Move the result cursor |
+| `PageDown` / `PageUp` | Move one page through the results |
+| `Enter` | Open the cursor result (no-op when there are no results) |
+| `Esc` | Close search, back to the untouched browser |
+| `Ctrl-C` | Quit Naskah |
+
+- Query editing reuses the footer prompt's model (`src/app/prompt.rs`):
+  a byte cursor kept on character boundaries, the same insert/delete/move
+  behaviour. Typing, deleting, or moving the cursor can change the query;
+  any query change resets the result cursor to the first result and
+  re-scores the snapshot synchronously.
+- `j`/`k` therefore type letters rather than move — unlike history, there
+  are no vim motion keys in this view; `Down`/`Up` and the page keys move.
+  `q` types `q`; only `Esc` (or opening a result) leaves the view.
+- Opening a note result closes search and opens the note in the reader
+  with a fresh reader history (the same as `Enter` in the browser),
+  scrolled to the best hit. Opening a code result closes search and opens
+  the code in the read-only code viewer at the top (as `Enter` on a code
+  entry does); an unreadable, binary/non-UTF-8, or over-cap code file stays
+  in the browser with the error in the message row. Leaving the reader or
+  code viewer returns to the browser listing as it was — search does not
+  navigate the browser to the result's folder, and the browser cursor does
+  not move.
+- `/` while a visual range is active commits the range first (the existing
+  browser behaviour for non-visual keys); selections themselves are
+  preserved and visible again on return.
+- Scrolling is by result row; movement, paging, query changes, and terminal
+  resize keep the cursor result visible (history's scrolling guarantee).
+
+## Matching and ranking
+
+### Matching
+
+- The query is trimmed. The whole trimmed query — spaces included — must
+  appear as **one substring** of a field. `getting started` finds that
+  phrase, in that order, with nothing in between.
+- Comparison is case-insensitive and Unicode-normalised: NFC-normalise,
+  then lowercase, applied to both the query and each field (the same
+  approach as `normalize_key` in `src/links/resolve.rs`). Percent-encoding,
+  path separators, and markdown syntax are matched literally as written.
+- No fuzzy subsequence matching, no tokenised AND, no regex, and no
+  diacritic folding (`cafe` does not match `café`) in this MVP.
+- Occurrences of the query in a field are counted non-overlapping.
+  An entry matches when its total score (below) is greater than zero.
+- A code file matches its filename only — the basename including its
+  extension (for example `main.rs`) — and scores as the title field at
+  weight 100. Its parent folders (path), headings, description, and body
+  are not searched; no body text is read for code files.
+
+### Ranking metrics
+
+Score is the sum over fields. Weights express field priority: a title hit
+carries as much weight as the largest body contribution the cap allows,
+and anything beyond a bare title hit wins outright.
+
+| Field | Weight | How counted |
+|---|---|---|
+| Title (first H1, else filename stem; code filename with extension) | 100 | Boolean: substring present or not |
+| Vault-relative path (notes only) | 80 | Boolean; the path as written with `/` separators |
+| Headings (notes only) | 50 | Per heading containing the query, capped at 5 headings |
+| Front-matter `description` (notes only) | 30 | Boolean |
+| Body (notes only) | 10 | Per occurrence across all body lines, capped at 10 occurrences |
+
+Tie-breaks, applied in order when scores are equal:
+
+1. More total occurrences, counted uncapped (title/path/description count
+   as one each; headings and body as counted).
+2. Shorter `title + vault-relative path` length (the more specific name wins).
+3. Most recently modified first; a missing modification time sorts last.
+4. Vault-relative path ascending, so ordering is fully deterministic.
+
+Worked consequences of the caps (the intended behaviour, not coincidences):
+
+- A title hit (100) ties a note with 10+ body occurrences at the cap
+  (10 × 10), then wins on tie-break 1 only if its occurrence count is
+  higher — a bare title hit has 1, so 10 body occurrences beat it. That is
+  deliberate: ten substantive mentions are stronger evidence than a passing
+  title. A title hit plus anything else wins outright.
+- One heading hit (50) beats up to four body occurrences, ties five, and
+  loses to six or more (subject to the same tie-breaks).
+- A description hit (30) sits between three and four body occurrences.
+
+The caps bound the score, not the evidence: tie-break 1 uses the uncapped
+occurrence counts. State this in code tests.
+
+### Best hit (snippet and landing)
+
+The best hit is the highest-weight field the query matched in; within a
+field, the earliest match in document order wins.
+
+| Best-hit field | Snippet | `Enter` lands |
+|---|---|---|
+| Title or path (note) | First body line (context only) | Top of the note |
+| Heading | The heading text | That heading (`Reader::scroll_to_heading` with the matching occurrence index, so duplicate headings land on the right one) |
+| Description | The description text | Top of the note |
+| Body | The matching line, windowed around the match | The matching line |
+| Title (code file) | None (code bodies are never read) | Top of the code viewer |
+
+Landing on a body line: the snapshot stores the source line number of the
+first body occurrence. The reader is rendered from markdown, so line
+numbers do not map exactly onto rendered rows; landing scrolls to the
+first rendered line containing that source line's text (trimmed), the same
+contains-matching the heading scroll already uses. This is approximate
+under wrapping and reflow — the spec accepts that rather than building a
+source-to-rendered line map in this MVP. If no rendered line contains the
+text (e.g. the line is inside a code block the snippet still searched),
+the note opens at the top.
+
+## Non-goals
+
+- No in-note find (`/` in the reader), and no find-next/previous.
+- No current-folder-only filter mode; vault-wide only.
+- No fuzzy, tokenised, regex, or case-sensitive query modes; no query
+  syntax of any kind.
+- No search over tags, other front-matter keys, link targets, or code file
+  bodies/paths; markdown notes keep the full field set and allowed code
+  files match their filename only.
+- No actions on results beyond opening (no edit, trash, copy, or rename
+  from search), and no result preview/peek pane.
+- No live updates while the view is open, no persisted index, no
+  long-lived background indexer or shared worker for search (only the
+  one-shot per-open body scan), and no search-specific configuration keys.
+
+## Acceptance criteria
+
+- `/` in the browser opens search immediately over every visible note in
+  the vault; opening performs no synchronous disk scan. `/` does nothing in
+  the reader, history, help overlay, prompt, or confirm.
+- Opening emits a background full-scan request carrying the configured
+  `CodeExtensions` filter (allowlist minus denylist); stale results for older requests are ignored,
+  including after closing and reopening search. The full snapshot replaces
+  the metadata snapshot without losing the selected result by relative path
+  when it still matches.
+- While body text is loading, metadata queries return results immediately,
+  a query with no current results shows `searching vault…` (not the
+  no-results message), and the help row includes the indexing suffix.
+  Code filename results appear only once the background full scan arrives.
+- With code visibility at its default (empty `code_extensions`), search
+  stays markdown-only even when `code_extensions_exclude` is non-empty. With
+  allowed extensions or `"*"`, visible code files allowed after exclusions
+  join the results; denied extensions stay out even when explicitly allowed
+  or covered by `"*"`, while markdown notes remain searchable. Code results
+  match by filename with extension at title weight 100, never by body or
+  parent path, and show the `</` glyph with no snippet.
+- Typing narrows results live, one row per matching note or code file, in
+  the weighted order above with deterministic tie-breaks; the header count
+  matches the rows.
+- `Enter` opens the cursor note at its best hit: heading hits land on the
+  heading (including duplicates), body hits land on the matching line
+  where the rendered text allows it, title/path/description hits open at
+  the top. A code result opens in the code viewer at the top; open errors
+  stay in the browser message row.
+- `Esc` closes search and restores the browser — directory, cursor, scroll,
+  selection, clipboard, visual state — exactly as it was; the snapshot is
+  dropped.
+- Empty query shows the hint and no rows; a query with no matches shows
+  the no-results line once loading completes; narrow terminals drop
+  snippet, then path, then truncate the title, without panicking.
+- Search performs no filesystem writes and no watcher or config changes.
+
+## Implementation map
+
+Implemented layout:
+
+| Area | Where | Change |
+|---|---|---|
+| Snapshot + scoring | `src/search.rs`, `docs/search.md` | Walk, read-once snapshot with one owned body string (reuse `links::extract` and `note_meta::parse_description`), filename-only code records for files allowed by `CodeExtensions` after exclusions via `Snapshot::scan_with`, metadata-only `Snapshot::from_index` and `Snapshot::empty`, normalisation, weighted scoring, best-hit selection; unit tests |
+| View state + keys | `src/app/search.rs` | `SearchView` (query + cursor into `Prompt`-style editing, snapshot, results, cursor/scroll, `request_id`, `body_pending`), `new`/`loading`/`replace_snapshot`, cursor preservation by relative path, Enter routing to `open_code` for code results and `open_reader` for notes; app tests |
+| Routing | `src/app/update.rs`, `src/app/mod.rs`, `src/app/message.rs` | `/` opens from browser state with metadata/empty snapshot and emits `Effect::BuildSearch { root, code, request_id }`; `Msg::SearchLoaded` accepted only for the current `request_id`; `Msg::IndexLoaded` refreshes a pending search snapshot; `App::search_request`; search keys checked beside history (before prompt/confirm); resize forwarding like history |
+| Background scan | `src/main.rs` | `Effect::BuildSearch` runs `Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search` thread directly (not the shared FIFO worker) and sends `Msg::SearchLoaded` |
+| Rendering | `src/ui/search.rs`, `src/ui/mod.rs` | Full-screen draw branch like history; `</` code rows with no snippet; `searching vault…` while pending with no results; help suffix ` · indexing vault…`; snippet windowing in `src/ui/text.rs` if needed; theme tokens only |
+| Landing | `src/reader.rs` | `scroll_to_line_containing(text)` beside `scroll_to_heading` |
+| Help | `src/ui/help.rs` | Add `/ search` (the `?` overlay; the one-line help bar is already full) |
+| Docs | `docs/search.md`, `docs/app.md`, `docs/ui.md`, `docs/reader.md` | Per the module-doc rule, in the same change |
+
+Tests (focused, per the project workflow): scoring tiers, caps, and every
+tie-break; normalisation (case, NFC/NFD input, spaces in the query);
+snapshot skip rules (hidden, non-UTF-8, symlink loop); metadata-only
+snapshot behavior; best-hit choice per field including duplicate headings;
+code visibility defaults, allowed extensions, `"*"`, denylist precedence and
+markdown immunity, filename-with-extension matching at title weight 100, no
+body/path matching, code results absent
+until the full scan, code-viewer dispatch and open errors; key routing
+(typing `j`/`k`/`q`, `Esc` restore, `Enter` landing) via app tests and
+`TestBackend`; pending-body loading state, stale `request_id` rejection,
+and cursor preservation across snapshot replacement; narrow-width rendering
+without panics including `</` rows.
+
+## Deferred / later
+
+- In-note find in the reader (`/` while reading): next/previous match and
+  in-page highlighting, reusing this spec's matching rules.
+- A current-folder filter mode, if vault-wide search proves too broad for
+  day-to-day jumps.
+- Fuzzy subsequence matching as an automatic fallback when a substring
+  query finds nothing.
+- Search over tags and other front-matter fields once those are indexed
+  (linking Tier 1), and live snapshot refresh from watcher events.
