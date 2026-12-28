@@ -27,14 +27,20 @@ use crate::browser::CodeExtensions;
 use crate::links::{NoteIndex, extract};
 use crate::note_meta;
 
-/// Title field score: as large as the capped body contribution (10 × 10).
+/// Title field base score: as large as the capped body contribution (10 × 10).
 const TITLE_WEIGHT: usize = 100;
+/// Bonus when the whole title equals the query.
+const TITLE_EXACT_BONUS: usize = 50;
+/// Bonus when the title starts with the query (exact title wins first).
+const TITLE_PREFIX_BONUS: usize = 25;
 /// Vault-relative path field score.
 const PATH_WEIGHT: usize = 80;
 /// Headings field score per matching heading.
 const HEADING_WEIGHT: usize = 50;
-/// Maximum number of matching headings that add to the score.
-const HEADING_CAP: usize = 5;
+/// Maximum number of matching headings that add to the score. Capped at one
+/// so heading matches stay below a bare title hit (50 < 100); extra matching
+/// headings still count as tie-break evidence.
+const HEADING_CAP: usize = 1;
 /// Front-matter description field score.
 const DESCRIPTION_WEIGHT: usize = 30;
 /// Body field score per occurrence.
@@ -456,7 +462,19 @@ fn score_note<'a>(
         body_occurrences += count;
     }
 
-    let score = usize::from(title_hit) * TITLE_WEIGHT
+    let title_score = if title_hit {
+        TITLE_WEIGHT
+            + if note.title_norm == needle {
+                TITLE_EXACT_BONUS
+            } else if note.title_norm.starts_with(needle) {
+                TITLE_PREFIX_BONUS
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    let score = title_score
         + usize::from(path_hit) * PATH_WEIGHT
         + heading_hits.min(HEADING_CAP) * HEADING_WEIGHT
         + usize::from(description_hit) * DESCRIPTION_WEIGHT
@@ -1013,10 +1031,11 @@ mod tests {
 
     #[test]
     fn weighted_tiers_caps_and_worked_consequences() {
-        // Title hit (100) vs 10 body occurrences (capped at 10 × 10 = 100):
-        // the scores tie and the 10 body occurrences win on tie-break 1.
+        // A bare substring title hit (100) vs 10 body occurrences (capped at
+        // 10 × 10 = 100): the scores tie and the 10 body occurrences win on
+        // tie-break 1.
         let snapshot = snap(vec![
-            note("title.md", "Witchcraft", &[], None, &[], time(1)),
+            note("title.md", "Old witchcraft", &[], None, &[], time(1)),
             note(
                 "body.md",
                 "Notes",
@@ -1032,7 +1051,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].title, "Notes");
         assert_eq!(results[0].score, 100);
-        assert_eq!(results[1].title, "Witchcraft");
+        assert_eq!(results[1].title, "Old witchcraft");
         assert_eq!(results[1].score, 100);
 
         // A title hit plus anything else wins outright over a bare title.
@@ -1054,7 +1073,8 @@ mod tests {
         let results = snapshot.search("witchcraft");
         assert_eq!(results[0].path, "both.md");
 
-        // Headings: 50 each, capped at 5 headings for the score.
+        // Headings: 50 each, capped at 1 heading for the score so heading
+        // matches stay below a bare title hit.
         let snapshot = snap(vec![note(
             "many.md",
             "Many",
@@ -1067,7 +1087,7 @@ mod tests {
         )]);
         let results = snapshot.search("alpha");
         assert_eq!(results[0].path, "many.md");
-        assert_eq!(results[0].score, 250, "heading score caps at five headings");
+        assert_eq!(results[0].score, 50, "heading score caps at one heading");
 
         // One heading hit (50) beats up to four body occurrences (40), ties
         // five (50, body wins on uncapped occurrences), and loses to six (60).
@@ -1126,6 +1146,37 @@ mod tests {
                 .map(|r| (r.path.as_str(), r.score))
                 .collect::<Vec<_>>(),
             [("four.md", 40), ("three.md", 30), ("desc.md", 30)]
+        );
+    }
+
+    #[test]
+    fn title_match_quality_and_heading_cap_keep_titles_above_headings() {
+        let snapshot = snap(vec![
+            note("exact.md", "Rust", &[], None, &[], time(1)),
+            note("prefix.md", "Rust guide", &[], None, &[], time(1)),
+            note("substring.md", "Learning Rust", &[], None, &[], time(1)),
+            note(
+                "heading.md",
+                "Notes",
+                &["rust", "rust", "rust", "rust", "rust"],
+                None,
+                &[],
+                time(1),
+            ),
+        ]);
+
+        let results = snapshot.search("rust");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.path.as_str(), r.score))
+                .collect::<Vec<_>>(),
+            [
+                ("exact.md", 150),
+                ("prefix.md", 125),
+                ("substring.md", 100),
+                ("heading.md", 50),
+            ]
         );
     }
 
@@ -1225,8 +1276,8 @@ mod tests {
         assert_eq!(title_hit.snippet.matched, None);
         assert_eq!(
             title_hit.score,
-            100 + 80 + 10,
-            "title and path and one body hit"
+            TITLE_WEIGHT + TITLE_EXACT_BONUS + PATH_WEIGHT + 10,
+            "exact title and path and one body hit"
         );
 
         let desc_hit = results
@@ -1439,14 +1490,14 @@ mod tests {
         let snapshot = Snapshot::scan_with(root, &allowed);
         assert_eq!(snapshot.len(), 2);
 
-        // The filename with extension matches as a title at weight 100, with
-        // no body snippet.
+        // The filename with extension matches as an exact title, with no body
+        // snippet.
         let results = snapshot.search("main.rs");
         assert_eq!(results.len(), 1);
         assert!(results[0].is_code);
         assert_eq!(results[0].title, "main.rs");
         assert_eq!(results[0].best_hit, BestHit::Title);
-        assert_eq!(results[0].score, TITLE_WEIGHT);
+        assert_eq!(results[0].score, TITLE_WEIGHT + TITLE_EXACT_BONUS);
         assert_eq!(results[0].snippet.text, "");
         assert_eq!(results[0].snippet.matched, None);
 

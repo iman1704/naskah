@@ -16,7 +16,8 @@
 > by the browser's `code_extensions` allowlist after the
 > `code_extensions_exclude` denylist, matched by filename only (no body
 > text). The denylist wins over explicit allows and `"*"`; markdown notes
-> are unaffected. Code results score as the title at weight 100, use the
+> are unaffected. Code results score as the title (weight 100 plus title
+> quality bonuses), use the
 > `</` row glyph, and `Enter` opens them in the code viewer at the top. They
 > appear when the background full scan replaces the metadata snapshot.
 >
@@ -30,6 +31,12 @@
 > indexing is ready, and reopening never reindexes. The goal is that
 > `searching vault…` appears for less than 0.1s even when opening `/` and
 > typing immediately once the startup build has landed.
+>
+> Updated (2026-12-29): search ranking is rebalanced so headings never
+> outrank a bare title: heading score contributions are capped at one
+> matching heading (50 < 100), while extra matching headings remain in the
+> occurrence tie-break. Title matches also gain quality bonuses: exact title
+> +50, title prefix +25, plain substring +0.
 
 ## Summary
 
@@ -268,21 +275,24 @@ commands of its own.
 - Occurrences of the query in a field are counted non-overlapping.
   An entry matches when its total score (below) is greater than zero.
 - A code file matches its filename only — the basename including its
-  extension (for example `main.rs`) — and scores as the title field at
-  weight 100. Its parent folders (path), headings, description, and body
-  are not searched; no body text is read for code files.
+  extension (for example `main.rs`) — and scores as the title field (base
+  weight 100 plus exact/prefix title bonus). Its parent folders (path),
+  headings, description, and body are not searched; no body text is read
+  for code files.
 
 ### Ranking metrics
 
 Score is the sum over fields. Weights express field priority: a title hit
 carries as much weight as the largest body contribution the cap allows,
-and anything beyond a bare title hit wins outright.
+anything beyond a bare title hit wins outright, and heading contributions
+are capped below a bare title hit so headings never outrank titles. Title
+matches also earn a quality bonus for exact or prefix matches.
 
 | Field | Weight | How counted |
 |---|---|---|
-| Title (first H1, else filename stem; code filename with extension) | 100 | Boolean: substring present or not |
+| Title (first H1, else filename stem; code filename with extension) | 100 base + 50 exact / 25 prefix | Boolean substring, plus bonus when the normalized title equals the query (+50) or starts with it (+25) |
 | Vault-relative path (notes only) | 80 | Boolean; the path as written with `/` separators |
-| Headings (notes only) | 50 | Per heading containing the query, capped at 5 headings |
+| Headings (notes only) | 50 | Per heading containing the query, capped at 1 heading for the score (extra matching headings still count in tie-break 1) |
 | Front-matter `description` (notes only) | 30 | Boolean |
 | Body (notes only) | 10 | Per occurrence across all body lines, capped at 10 occurrences |
 
@@ -296,11 +306,15 @@ Tie-breaks, applied in order when scores are equal:
 
 Worked consequences of the caps (the intended behaviour, not coincidences):
 
-- A title hit (100) ties a note with 10+ body occurrences at the cap
-  (10 × 10), then wins on tie-break 1 only if its occurrence count is
-  higher — a bare title hit has 1, so 10 body occurrences beat it. That is
-  deliberate: ten substantive mentions are stronger evidence than a passing
-  title. A title hit plus anything else wins outright.
+- A bare substring title hit (100) ties a note with 10+ body occurrences at
+  the cap (10 × 10), then wins on tie-break 1 only if its occurrence count
+  is higher — a bare title hit has 1, so 10 body occurrences beat it. That
+  is deliberate: ten substantive mentions are stronger evidence than a
+  passing title. Exact (+50) and prefix (+25) title hits win outright, and
+  a title hit plus anything else wins outright.
+- Heading score contributions cap at one heading (50), so even many
+  matching headings stay below a bare title hit (100); extra matching
+  headings still count as evidence in tie-break 1.
 - One heading hit (50) beats up to four body occurrences, ties five, and
   loses to six or more (subject to the same tie-breaks).
 - A description hit (30) sits between three and four body occurrences.
@@ -372,7 +386,8 @@ the note opens at the top.
   allowed extensions or `"*"`, visible code files allowed after exclusions
   join the results; denied extensions stay out even when explicitly allowed
   or covered by `"*"`, while markdown notes remain searchable. Code results
-  match by filename with extension at title weight 100, never by body or
+  match by filename with extension as a title match (weight 100 plus title
+  quality bonuses), never by body or
   parent path, and show the `</` glyph with no snippet.
 - Typing narrows results live, one row per matching note or code file, in
   the weighted order above with deterministic tie-breaks; the header count
@@ -411,7 +426,7 @@ tie-break; normalisation (case, NFC/NFD input, spaces in the query);
 snapshot skip rules (hidden, non-UTF-8, symlink loop); metadata-only
 snapshot behavior; best-hit choice per field including duplicate headings;
 code visibility defaults, allowed extensions, `"*"`, denylist precedence and
-markdown immunity, filename-with-extension matching at title weight 100, no
+markdown immunity, filename-with-extension title matching, no
 body/path matching, code results absent
 until the full scan, code-viewer dispatch and open errors; key routing
 (typing `j`/`k`/`q`, `Esc` restore, `Enter` landing) via app tests and

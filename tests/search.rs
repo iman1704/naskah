@@ -908,7 +908,10 @@ fn code_results_appear_only_after_the_background_scan_and_respect_extensions() {
     assert!(result.is_code);
     assert_eq!(result.path, "main.rs");
     assert_eq!(result.title, "main.rs");
-    assert_eq!(result.score, 100);
+    assert_eq!(
+        result.score, 150,
+        "exact title match earns the quality bonus"
+    );
     assert_eq!(result.best_hit, naskah::search::BestHit::Title);
     assert!(result.snippet.text.is_empty());
 
