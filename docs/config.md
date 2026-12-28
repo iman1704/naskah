@@ -8,7 +8,8 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 
 ## What it handles
 
-- Uses `$XDG_CONFIG_HOME/naskah/naskah.toml` when `XDG_CONFIG_HOME` is set to an absolute path, otherwise `$HOME/.config/naskah/naskah.toml`. Relative XDG values are ignored.
+- Debug builds (`cfg!(debug_assertions)`) prefer the project-local config at `<project>/.naskah/naskah.toml`, resolved from `CARGO_MANIFEST_DIR` so it works regardless of the current directory. If the file is missing it is created with commented defaults like the standard config, and the example theme is installed under `.naskah/themes/example/theme.toml`. This keeps development from touching the real config. Release builds ignore the dev path.
+- Otherwise uses `$XDG_CONFIG_HOME/naskah/naskah.toml` when `XDG_CONFIG_HOME` is set to an absolute path, otherwise `$HOME/.config/naskah/naskah.toml`. Relative XDG values are ignored.
 - Creates the config file and any missing parent directories with commented defaults on first run.
 - Writes the bundled example theme to `themes/example/theme.toml` beside the config file on every config load, creating any missing directories. The file is overwritten if it already exists, so an install or upgrade always gets the template that matches the installed version. It is reference material only: copy it to `themes/<name>/theme.toml` before editing, then select that name with `theme = "<name>"`.
 - Parses TOML with serde. Missing keys use defaults, and unknown keys (including the legacy `pager`) are ignored.
@@ -83,7 +84,7 @@ pub enum ConfigError {
 - `Config.wikilinks` defaults to `true`; `Config.link_opener` is the trimmed command string or `None` when empty.
 - `Config.code_extensions` is `CodeExtensions::markdown_only()` when the keys are absent or empty, otherwise the normalized allowlist minus the `code_extensions_exclude` denylist (`code_extensions = ["py", "rs"]` or `["*"]`). Existing config files are not rewritten; new config files include both keys as `[]` with comments.
 - `Config.theme` is resolved at load time: `Theme::default()` unless `theme` names a valid theme file. An invalid name is `ThemeError::InvalidName`; a missing file, invalid TOML, or invalid color is reported with the theme file path.
-- `load()` reads the process environment. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
+- `load()` reads the process environment. In debug builds it selects the project-local `.naskah/naskah.toml` instead of the standard path; release builds use the standard path. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
 - `load_from()` also installs or refreshes `themes/example/theme.toml` relative to the config file. Failure to create that directory or write the template returns `CreateExampleThemeDir` or `WriteExampleTheme`.
 
 ## Example

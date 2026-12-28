@@ -109,13 +109,21 @@ pub struct Config {
 
 impl Config {
     /// Load the standard config file, creating it with defaults on first run.
+    ///
+    /// Debug builds prefer the project-local config at
+    /// `<project>/.naskah/naskah.toml` (created on first run), so development
+    /// never touches the real config under `~/.config`. Release builds always
+    /// use the standard config path.
     pub fn load() -> Result<Self, ConfigError> {
         let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty());
 
-        let path = config_path_from(xdg_config_home.as_deref(), home.as_deref())?;
+        let path = match dev_config_path() {
+            Some(path) => path,
+            None => config_path_from(xdg_config_home.as_deref(), home.as_deref())?,
+        };
         let cwd = env::current_dir().map_err(ConfigError::CurrentDir)?;
         let editor_env = env::var("EDITOR").ok();
 
@@ -239,6 +247,17 @@ pub enum ConfigError {
     Theme(#[from] ThemeError),
 }
 
+/// Project-local config path used by debug builds.
+///
+/// Returns `None` in release builds so they never read or write it.
+fn dev_config_path() -> Option<PathBuf> {
+    cfg!(debug_assertions).then(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".naskah")
+            .join("naskah.toml")
+    })
+}
+
 /// Build the standard config path from XDG and home values.
 ///
 /// Relative `XDG_CONFIG_HOME` values are ignored, as the XDG spec requires an
@@ -359,6 +378,17 @@ mod tests {
             config_path_from(Some(Path::new("relative")), Some(Path::new("/home")))
                 .expect("config path"),
             expected
+        );
+    }
+
+    #[test]
+    fn dev_config_is_only_used_in_debug_builds() {
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".naskah")
+            .join("naskah.toml");
+        assert_eq!(
+            dev_config_path(),
+            cfg!(debug_assertions).then_some(expected)
         );
     }
 
