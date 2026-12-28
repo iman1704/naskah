@@ -330,6 +330,7 @@ impl App {
         self.pending_effects.push(Effect::BuildSearch {
             root: self.root.clone(),
             code: self.code_extensions.clone(),
+            respect_gitignore: self.respect_gitignore,
             request_id: self.search_request,
         });
     }
@@ -369,8 +370,12 @@ impl App {
             self.search_index_dirty_paths.extend(paths.iter().cloned());
             return;
         };
-        if snapshot.refresh_paths(&self.root, paths, &self.code_extensions)
-            == RefreshOutcome::NeedsRescan
+        if snapshot.refresh_paths_filtered(
+            &self.root,
+            paths,
+            &self.code_extensions,
+            self.respect_gitignore,
+        ) == RefreshOutcome::NeedsRescan
         {
             self.request_search_rebuild();
         }

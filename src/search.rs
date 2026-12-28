@@ -24,6 +24,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::browser::CodeExtensions;
+use crate::gitignore::GitignoreChain;
 use crate::links::{NoteIndex, extract};
 use crate::note_meta;
 
@@ -210,9 +211,23 @@ impl Snapshot {
     /// (with extension) is the title. The markdown-only default keeps the
     /// scan notes-only, and exclusions never hide markdown notes.
     pub fn scan_with(root: &Path, code: &CodeExtensions) -> Self {
+        Self::scan_filtered(root, code, false)
+    }
+
+    /// Like [`Self::scan_with`], but also hides entries matched by
+    /// `.gitignore` files under `root` when `respect_gitignore` is enabled.
+    pub fn scan_filtered(root: &Path, code: &CodeExtensions, respect_gitignore: bool) -> Self {
         let mut tasks = Vec::new();
         let mut visited = HashSet::new();
-        walk(root, Path::new(""), &mut visited, &mut tasks, code);
+        let mut ignore = respect_gitignore.then(|| GitignoreChain::for_dir(root, root));
+        walk(
+            root,
+            Path::new(""),
+            &mut visited,
+            &mut tasks,
+            code,
+            ignore.as_mut(),
+        );
         Self {
             notes: process_tasks(tasks),
         }
@@ -231,6 +246,18 @@ impl Snapshot {
         path: &Path,
         code: &CodeExtensions,
     ) -> RefreshOutcome {
+        self.refresh_path_filtered(root, path, code, false)
+    }
+
+    /// Like [`Self::refresh_path`], also dropping files matched by
+    /// `.gitignore` under `root` when `respect_gitignore` is enabled.
+    pub fn refresh_path_filtered(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        code: &CodeExtensions,
+        respect_gitignore: bool,
+    ) -> RefreshOutcome {
         let Some(relative) = relative_key(root, path) else {
             return RefreshOutcome::Unchanged;
         };
@@ -247,7 +274,18 @@ impl Snapshot {
                     .or_else(|| relative.file_name())
                     .map(std::ffi::OsStr::to_os_string)
                     .unwrap_or_default();
-                if is_markdown(&relative) {
+                let ignored = respect_gitignore && {
+                    let parent = relative.parent().unwrap_or(Path::new(""));
+                    let chain = GitignoreChain::for_dir(root, &root.join(parent));
+                    chain.is_ignored(&root.join(&relative), false)
+                };
+                if ignored {
+                    if self.remove_entry(&relative) {
+                        RefreshOutcome::Updated
+                    } else {
+                        RefreshOutcome::Unchanged
+                    }
+                } else if is_markdown(&relative) {
                     let note = read_note(&absolute, relative.clone(), metadata.modified().ok());
                     match note {
                         Some(note) => {
@@ -292,9 +330,20 @@ impl Snapshot {
         paths: &[PathBuf],
         code: &CodeExtensions,
     ) -> RefreshOutcome {
+        self.refresh_paths_filtered(root, paths, code, false)
+    }
+
+    /// Like [`Self::refresh_paths`], applying the `.gitignore` toggle.
+    pub fn refresh_paths_filtered(
+        &mut self,
+        root: &Path,
+        paths: &[PathBuf],
+        code: &CodeExtensions,
+        respect_gitignore: bool,
+    ) -> RefreshOutcome {
         let mut outcome = RefreshOutcome::Unchanged;
         for path in paths {
-            match self.refresh_path(root, path, code) {
+            match self.refresh_path_filtered(root, path, code, respect_gitignore) {
                 RefreshOutcome::NeedsRescan => outcome = RefreshOutcome::NeedsRescan,
                 RefreshOutcome::Updated if outcome == RefreshOutcome::Unchanged => {
                     outcome = RefreshOutcome::Updated;
@@ -794,6 +843,7 @@ fn walk(
     visited: &mut HashSet<PathBuf>,
     tasks: &mut Vec<ScanTask>,
     code: &CodeExtensions,
+    mut ignore: Option<&mut GitignoreChain>,
 ) {
     let Ok(canonical) = fs::canonicalize(dir) else {
         return;
@@ -825,8 +875,21 @@ fn walk(
             continue;
         };
         let child_relative = relative.join(&name);
-        if metadata.is_dir() {
-            walk(&path, &child_relative, visited, tasks, code);
+        let is_dir = metadata.is_dir();
+        if ignore
+            .as_deref()
+            .is_some_and(|ignore| ignore.is_ignored(&path, is_dir))
+        {
+            continue;
+        }
+        if is_dir {
+            if let Some(ignore) = ignore.as_deref_mut() {
+                ignore.enter(&path);
+                walk(&path, &child_relative, visited, tasks, code, Some(ignore));
+                ignore.leave();
+            } else {
+                walk(&path, &child_relative, visited, tasks, code, None);
+            }
         } else if metadata.is_file() && is_markdown(Path::new(&name)) {
             tasks.push(ScanTask::Note {
                 path,

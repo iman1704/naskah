@@ -22,6 +22,7 @@ fn creates_a_missing_config_with_defaults() {
     assert!(config.fetch_remote_images);
     assert!(config.wikilinks);
     assert_eq!(config.link_opener, None);
+    assert!(!config.respect_gitignore);
 
     let contents = fs::read_to_string(&config_path).expect("read created config");
     assert!(contents.contains("notes_dir = \"\""));
@@ -30,6 +31,22 @@ fn creates_a_missing_config_with_defaults() {
     assert!(contents.contains("wikilinks = true"));
     assert!(contents.contains("link_opener = \"\""));
     assert!(contents.contains("theme = \"\""));
+    assert!(contents.contains("respect_gitignore = false"));
+}
+
+#[test]
+fn respects_gitignore_only_when_enabled() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+
+    write_config(&config_path, "");
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("default config");
+    assert!(!config.respect_gitignore);
+
+    write_config(&config_path, "respect_gitignore = true\n");
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("enabled config");
+    assert!(config.respect_gitignore);
 }
 
 #[test]

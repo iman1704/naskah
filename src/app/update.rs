@@ -97,8 +97,12 @@ impl App {
                     let dirty_paths = std::mem::take(&mut self.search_index_dirty_paths);
                     if !needs_rebuild
                         && !dirty_paths.is_empty()
-                        && snapshot.refresh_paths(&self.root, &dirty_paths, &self.code_extensions)
-                            == crate::search::RefreshOutcome::NeedsRescan
+                        && snapshot.refresh_paths_filtered(
+                            &self.root,
+                            &dirty_paths,
+                            &self.code_extensions,
+                            self.respect_gitignore,
+                        ) == crate::search::RefreshOutcome::NeedsRescan
                     {
                         needs_rebuild = true;
                     }

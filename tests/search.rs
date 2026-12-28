@@ -90,11 +90,12 @@ fn open_search(app: &mut App) {
         if let Effect::BuildSearch {
             root,
             code,
+            respect_gitignore,
             request_id,
         } = effect
         {
             app.update(Msg::SearchLoaded {
-                snapshot: Snapshot::scan_with(&root, &code),
+                snapshot: Snapshot::scan_filtered(&root, &code, respect_gitignore),
                 request_id,
             });
         }
@@ -1102,4 +1103,61 @@ fn code_rows_use_the_code_glyph_with_no_snippet_and_stay_aligned_when_narrow() {
         let buffer = render_buffer(&mut app, width, 12);
         assert_eq!(buffer.content().len(), width as usize * 12);
     }
+}
+
+#[test]
+fn gitignore_filter_hides_ignored_notes_and_code_and_refresh_drops_them() {
+    let dir = vault(&[
+        (".gitignore", "ignored.md\n*.rs\n!keep.rs\n"),
+        ("visible.md", "# Visible\n\nbody\n"),
+        ("ignored.md", "# Ignored\n\nsecret\n"),
+        ("main.rs", "fn main() {}\n"),
+        ("keep.rs", "fn keep() {}\n"),
+    ]);
+    let root = dir.path();
+    let filter = CodeExtensions::parse(["rs"]);
+
+    let unfiltered = Snapshot::scan_with(root, &filter);
+    assert!(
+        unfiltered
+            .search("ignored")
+            .iter()
+            .any(|result| result.path == "ignored.md")
+    );
+    assert!(
+        unfiltered
+            .search("main.rs")
+            .iter()
+            .any(|result| result.path == "main.rs")
+    );
+
+    let filtered = Snapshot::scan_filtered(root, &filter, true);
+    assert!(
+        filtered
+            .search("visible")
+            .iter()
+            .any(|result| result.path == "visible.md")
+    );
+    assert!(
+        filtered
+            .search("ignored")
+            .iter()
+            .all(|result| result.path != "ignored.md")
+    );
+    assert!(filtered.search("main.rs").is_empty());
+    assert!(
+        filtered
+            .search("keep.rs")
+            .iter()
+            .any(|result| result.path == "keep.rs")
+    );
+
+    let mut refreshed = unfiltered;
+    refreshed.refresh_path_filtered(root, &root.join("ignored.md"), &filter, true);
+    assert!(
+        refreshed
+            .search("ignored")
+            .iter()
+            .all(|result| result.path != "ignored.md")
+    );
 }

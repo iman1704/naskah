@@ -92,6 +92,9 @@ pub struct App {
     pub code_view: Option<CodeViewer>,
     /// Non-markdown extensions listed in `FILES`; empty is markdown-only.
     pub code_extensions: CodeExtensions,
+    /// Whether `.gitignore` files under `root` hide entries from the browser,
+    /// folder scans, and search.
+    pub respect_gitignore: bool,
     /// The full-screen commit history view, when open.
     pub history: Option<HistoryView>,
     /// The full-screen vault search view, when open.
@@ -200,6 +203,7 @@ impl App {
             reader: None,
             code_view: None,
             code_extensions: CodeExtensions::markdown_only(),
+            respect_gitignore: false,
             history: None,
             search: None,
             index,
@@ -458,8 +462,10 @@ impl App {
         self.pending_scan_dir = Some(self.notes_dir.clone());
         self.pending_folders = folders.iter().cloned().collect();
         Some(crate::app::Effect::ScanFolders {
+            root: self.root.clone(),
             dir: self.notes_dir.clone(),
             folders,
+            respect_gitignore: self.respect_gitignore,
         })
     }
 

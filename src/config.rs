@@ -38,6 +38,9 @@ link_opener = \"\"
 # \"default\" uses the built-in palette.
 theme = \"\"
 
+# Hide files and folders matched by .gitignore files under notes_dir.
+respect_gitignore = false
+
 # File extensions shown in the browser's FILES section. Empty lists markdown
 # notes only. Leading dots are optional and extensions are case-insensitive;
 # \"*\" shows every non-hidden non-markdown file.
@@ -62,6 +65,7 @@ struct RawConfig {
     wikilinks: bool,
     link_opener: String,
     theme: String,
+    respect_gitignore: bool,
     code_extensions: Vec<String>,
     code_extensions_exclude: Vec<String>,
 }
@@ -75,6 +79,7 @@ impl Default for RawConfig {
             wikilinks: true,
             link_opener: String::new(),
             theme: String::new(),
+            respect_gitignore: false,
             code_extensions: Vec::new(),
             code_extensions_exclude: Vec::new(),
         }
@@ -101,6 +106,8 @@ pub struct Config {
     pub link_opener: Option<String>,
     /// Active color theme, loaded once from `themes/<name>/theme.toml`.
     pub theme: Theme,
+    /// Whether entries matched by `.gitignore` files are hidden.
+    pub respect_gitignore: bool,
     /// Non-markdown file extensions shown in `FILES`, minus the
     /// `code_extensions_exclude` denylist (which takes precedence); an empty
     /// allowlist means markdown-only browsing.
@@ -148,6 +155,7 @@ impl Config {
             wikilinks,
             link_opener,
             theme,
+            respect_gitignore,
             code_extensions,
             code_extensions_exclude,
         } = read_or_create(path)?;
@@ -178,6 +186,7 @@ impl Config {
             wikilinks,
             link_opener,
             theme: Theme::load(config_dir, &theme)?,
+            respect_gitignore,
             code_extensions: CodeExtensions::parse_with_exclusions(
                 code_extensions,
                 code_extensions_exclude,

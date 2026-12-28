@@ -480,3 +480,86 @@ fn folder_scans_stay_markdown_only_when_code_files_exist() {
         }
     );
 }
+
+#[test]
+fn gitignore_toggle_hides_matching_entries_with_nested_and_negated_rules() {
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::write(
+        dir.join(".gitignore"),
+        "ignored.md\nignored_dir/\n*.tmp\n!keep.tmp\n",
+    )
+    .expect("write root gitignore");
+    fs::write(dir.join("visible.md"), "visible").expect("write visible");
+    fs::write(dir.join("ignored.md"), "ignored").expect("write ignored");
+    fs::create_dir_all(dir.join("ignored_dir")).expect("create ignored dir");
+    fs::write(dir.join("ignored_dir/inner.md"), "inner").expect("write inner");
+    fs::write(dir.join("drop.tmp"), "drop").expect("write dropped tmp");
+    fs::write(dir.join("keep.tmp"), "keep").expect("write kept tmp");
+    fs::create_dir_all(dir.join("nested")).expect("create nested");
+    fs::write(dir.join("nested/.gitignore"), "secret.md\n").expect("write nested ignore");
+    fs::write(dir.join("nested/keep.md"), "keep").expect("write nested keep");
+    fs::write(dir.join("nested/secret.md"), "secret").expect("write nested secret");
+
+    let code = browser::CodeExtensions::parse(["*"]);
+    let unfiltered = browser::list_with(dir, &code).expect("unfiltered list");
+    let names: Vec<&str> = unfiltered.iter().map(|entry| entry.name.as_str()).collect();
+    for expected in ["ignored.md", "ignored_dir", "drop.tmp", "keep.tmp"] {
+        assert!(names.contains(&expected), "default keeps {expected}");
+    }
+
+    let filtered = browser::list_filtered(dir, dir, &code, true).expect("filtered list");
+    let names: Vec<&str> = filtered.iter().map(|entry| entry.name.as_str()).collect();
+    assert!(names.contains(&"visible.md"));
+    assert!(names.contains(&"nested"));
+    assert!(names.contains(&"keep.tmp"));
+    for hidden in ["ignored.md", "ignored_dir", "drop.tmp"] {
+        assert!(!names.contains(&hidden), "gitignore hides {hidden}");
+    }
+
+    let nested = browser::list_filtered(dir, &dir.join("nested"), &code, true)
+        .expect("filtered nested list");
+    let names: Vec<&str> = nested.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["keep.md"]);
+}
+
+#[test]
+fn folder_scan_filtered_respects_gitignore() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let root = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::write(root.join(".gitignore"), "docs/ignored.md\n").expect("write gitignore");
+    write_note_at(&root.join("docs/visible.md"), base);
+    write_note_at(
+        &root.join("docs/ignored.md"),
+        base + Duration::from_secs(60),
+    );
+
+    let unfiltered = browser::folder_scan(&root.join("docs"));
+    assert_eq!(
+        unfiltered
+            .preview
+            .as_ref()
+            .map(|preview| preview.title.as_str()),
+        Some("ignored")
+    );
+    assert_eq!(unfiltered.children.notes, 2);
+
+    let filtered = browser::folder_scan_filtered(root, &root.join("docs"), true);
+    assert_eq!(
+        filtered
+            .preview
+            .as_ref()
+            .map(|preview| preview.title.as_str()),
+        Some("visible")
+    );
+    assert_eq!(
+        filtered.children,
+        browser::ChildCounts {
+            folders: 0,
+            notes: 1
+        }
+    );
+}

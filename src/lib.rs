@@ -10,6 +10,7 @@ pub mod config;
 pub mod editor;
 pub mod error;
 pub mod files;
+pub mod gitignore;
 pub mod history;
 pub mod images;
 pub mod links;

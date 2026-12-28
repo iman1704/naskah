@@ -45,11 +45,17 @@ fn run() -> Result<(), Error> {
     ensure_terminal()?;
 
     let config = config::Config::load()?;
-    let entries = browser::list_with(&config.notes_dir, &config.code_extensions)?;
+    let entries = browser::list_filtered(
+        &config.notes_dir,
+        &config.notes_dir,
+        &config.code_extensions,
+        config.respect_gitignore,
+    )?;
     let wikilinks = config.wikilinks;
     let mut app = App::new(config.notes_dir, entries);
     app.set_wikilinks(wikilinks);
     app.code_extensions = config.code_extensions;
+    app.respect_gitignore = config.respect_gitignore;
     app.start_search_index();
     app.theme = config.theme;
     app.images.set_fetch_remote(config.fetch_remote_images);
@@ -152,14 +158,14 @@ fn ensure_terminal() -> Result<(), Error> {
 /// Results return on `receiver` and are applied as `Msg`s next loop pass.
 struct BackgroundWorkers {
     sender: Sender<Effect>,
-    search_sender: Sender<(PathBuf, CodeExtensions, u64)>,
+    search_sender: Sender<(PathBuf, CodeExtensions, bool, u64)>,
     receiver: Receiver<Msg>,
 }
 
 impl BackgroundWorkers {
     fn spawn() -> Self {
         let (job_tx, job_rx) = channel::<Effect>();
-        let (search_tx, search_rx) = channel::<(PathBuf, CodeExtensions, u64)>();
+        let (search_tx, search_rx) = channel::<(PathBuf, CodeExtensions, bool, u64)>();
         let (done_tx, done_rx) = channel::<Msg>();
         let worker_done = done_tx.clone();
         let _ = std::thread::Builder::new()
@@ -182,9 +188,12 @@ impl BackgroundWorkers {
             Effect::BuildSearch {
                 root,
                 code,
+                respect_gitignore,
                 request_id,
             } => {
-                let _ = self.search_sender.send((root, code, request_id));
+                let _ = self
+                    .search_sender
+                    .send((root, code, respect_gitignore, request_id));
             }
             Effect::BuildIndex { .. }
             | Effect::LoadNoteMeta { .. }
@@ -205,7 +214,7 @@ impl BackgroundWorkers {
     }
 }
 
-fn search_loop(jobs: Receiver<(PathBuf, CodeExtensions, u64)>, done: Sender<Msg>) {
+fn search_loop(jobs: Receiver<(PathBuf, CodeExtensions, bool, u64)>, done: Sender<Msg>) {
     while let Ok(job) = jobs.recv() {
         // Collapse rapid open/close requests to the latest one; its result is
         // the only one a currently open view can accept.
@@ -213,10 +222,10 @@ fn search_loop(jobs: Receiver<(PathBuf, CodeExtensions, u64)>, done: Sender<Msg>
         while let Ok(next) = jobs.try_recv() {
             latest = next;
         }
-        let (root, code, request_id) = latest;
+        let (root, code, respect_gitignore, request_id) = latest;
         if done
             .send(Msg::SearchLoaded {
-                snapshot: Snapshot::scan_with(&root, &code),
+                snapshot: Snapshot::scan_filtered(&root, &code, respect_gitignore),
                 request_id,
             })
             .is_err()
@@ -245,10 +254,20 @@ fn background_loop(jobs: Receiver<Effect>, done: Sender<Msg>) {
                     .collect();
                 Msg::NoteMetaLoaded(loaded)
             }
-            Effect::ScanFolders { dir, folders } => {
+            Effect::ScanFolders {
+                root,
+                dir,
+                folders,
+                respect_gitignore,
+            } => {
                 let scans = folders
                     .into_iter()
-                    .map(|folder| (folder.clone(), browser::folder_scan(&folder)))
+                    .map(|folder| {
+                        (
+                            folder.clone(),
+                            browser::folder_scan_filtered(&root, &folder, respect_gitignore),
+                        )
+                    })
                     .collect();
                 Msg::FolderScansLoaded { dir, scans }
             }
@@ -457,7 +476,12 @@ fn apply_effects(
     while let Some(effect) = pending.pop() {
         match effect {
             Effect::LoadDirectory { path, reselect } => {
-                let message = match browser::list_with(&path, &app.code_extensions) {
+                let message = match browser::list_filtered(
+                    &app.root,
+                    &path,
+                    &app.code_extensions,
+                    app.respect_gitignore,
+                ) {
                     Ok(entries) => Msg::DirectoryLoaded {
                         path,
                         entries,
@@ -468,7 +492,12 @@ fn apply_effects(
                 pending.extend(app.update(message));
             }
             Effect::RefreshDirectory { dir } => {
-                let message = match browser::list_with(&dir, &app.code_extensions) {
+                let message = match browser::list_filtered(
+                    &app.root,
+                    &dir,
+                    &app.code_extensions,
+                    app.respect_gitignore,
+                ) {
                     Ok(entries) => Msg::RefreshLoaded { dir, entries },
                     Err(error) => Msg::RefreshFailed {
                         error: error.to_string(),
@@ -551,7 +580,9 @@ fn open_editor(
         app.error = Some(error.to_string());
     }
     let dir = app.notes_dir.clone();
-    if let Ok(entries) = browser::list_with(&dir, &app.code_extensions) {
+    if let Ok(entries) =
+        browser::list_filtered(&app.root, &dir, &app.code_extensions, app.respect_gitignore)
+    {
         for effect in app.update(Msg::RefreshLoaded { dir, entries }) {
             workers.start(effect);
         }

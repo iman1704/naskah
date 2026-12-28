@@ -79,14 +79,21 @@ pub enum Effect {
     BuildIndex { root: PathBuf, wikilinks: bool },
     /// Read the full search snapshot off the critical path. `code` carries
     /// the configured code visibility so allowed code files join the scan
-    /// by filename only.
+    /// by filename only, and `respect_gitignore` hides ignored paths.
     BuildSearch {
         root: PathBuf,
         code: CodeExtensions,
+        respect_gitignore: bool,
         request_id: u64,
     },
     /// Load metadata for notes that are not cached yet.
     LoadNoteMeta { paths: Vec<PathBuf> },
-    /// Compute previews/child counts for the folders of `dir`'s listing.
-    ScanFolders { dir: PathBuf, folders: Vec<PathBuf> },
+    /// Compute previews/child counts for the folders of `dir`'s listing,
+    /// applying `.gitignore` rules from `root` when enabled.
+    ScanFolders {
+        root: PathBuf,
+        dir: PathBuf,
+        folders: Vec<PathBuf>,
+        respect_gitignore: bool,
+    },
 }

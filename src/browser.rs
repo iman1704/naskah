@@ -9,6 +9,8 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
+use crate::gitignore::GitignoreChain;
+
 /// Which non-markdown files the browser lists in `FILES`.
 ///
 /// The default is markdown-only: no code files are listed. Extensions are
@@ -230,10 +232,25 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
 /// name as a tie-breaker. With no visible code files, the rendered file
 /// section falls back to NOTES without changing this order.
 pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, BrowserError> {
+    list_filtered(dir, dir, code, false)
+}
+
+/// List visible entries in `dir`, applying `.gitignore` rules rooted at `root`
+/// when `respect_gitignore` is enabled.
+///
+/// `dir` is normally `root` or one of its descendants. The chain includes
+/// `.gitignore` files from `root` down to `dir`.
+pub fn list_filtered(
+    root: &Path,
+    dir: &Path,
+    code: &CodeExtensions,
+    respect_gitignore: bool,
+) -> Result<Vec<Entry>, BrowserError> {
     let read_dir = fs::read_dir(dir).map_err(|source| BrowserError::ReadDir {
         path: dir.to_path_buf(),
         source,
     })?;
+    let ignore = respect_gitignore.then(|| GitignoreChain::for_dir(root, dir));
 
     let mut entries = Vec::new();
     for item in read_dir {
@@ -253,6 +270,12 @@ pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, Browse
             continue;
         };
         let is_dir = metadata.is_dir();
+        if ignore
+            .as_ref()
+            .is_some_and(|ignore| ignore.is_ignored(&path, is_dir))
+        {
+            continue;
+        }
         if !is_dir && !(metadata.is_file() && (is_markdown(&name) || code.allows(&name))) {
             continue;
         }
@@ -302,8 +325,15 @@ pub struct FolderScan {
 /// This is the recursive work `list` used to do inline; callers should run it
 /// off the startup path and merge the result into the entry.
 pub fn folder_scan(dir: &Path) -> FolderScan {
+    folder_scan_filtered(dir, dir, false)
+}
+
+/// Like [`folder_scan`], but applies `.gitignore` rules rooted at `root` when
+/// `respect_gitignore` is enabled.
+pub fn folder_scan_filtered(root: &Path, dir: &Path, respect_gitignore: bool) -> FolderScan {
     let mut visited = HashSet::new();
-    let scan = scan_folder(dir, &mut visited);
+    let mut ignore = respect_gitignore.then(|| GitignoreChain::for_dir(root, dir));
+    let scan = scan_folder(dir, &mut visited, ignore.as_mut());
     FolderScan {
         preview: scan.newest.map(|note| NotePreview {
             title: note.title,
@@ -318,7 +348,11 @@ struct FolderScanInner {
     children: ChildCounts,
 }
 
-fn scan_folder(dir: &Path, visited: &mut HashSet<PathBuf>) -> FolderScanInner {
+fn scan_folder(
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    mut ignore: Option<&mut GitignoreChain>,
+) -> FolderScanInner {
     let mut scan = FolderScanInner {
         newest: None,
         children: ChildCounts::default(),
@@ -342,10 +376,24 @@ fn scan_folder(dir: &Path, visited: &mut HashSet<PathBuf>) -> FolderScanInner {
         let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
+        let is_dir = metadata.is_dir();
+        if ignore
+            .as_deref()
+            .is_some_and(|ignore| ignore.is_ignored(&path, is_dir))
+        {
+            continue;
+        }
 
-        let candidate = if metadata.is_dir() {
+        let candidate = if is_dir {
             scan.children.folders += 1;
-            scan_folder(&path, visited).newest
+            if let Some(ignore) = ignore.as_deref_mut() {
+                ignore.enter(&path);
+                let newest = scan_folder(&path, visited, Some(ignore)).newest;
+                ignore.leave();
+                newest
+            } else {
+                scan_folder(&path, visited, None).newest
+            }
         } else if metadata.is_file() && is_markdown(&name) {
             scan.children.notes += 1;
             let Some(modified) = metadata.modified().ok() else {

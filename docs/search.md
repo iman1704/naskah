@@ -8,8 +8,8 @@ Provides the vault-wide search snapshot and ranking backend for the full-screen 
 
 ## What it handles
 
-- Recursive vault scan (`Snapshot::scan` / `Snapshot::scan_with`): reads every `*.md` file case-insensitively under the root using the same visibility rules as the link index. Hidden names starting with `.` are skipped, directory symlinks are followed with a canonical-path visited-set loop guard, dangling symlinks are skipped, and unreadable or non-UTF-8 notes are skipped silently. `scan(root)` stays markdown-only; `scan_with(root, code)` also records the visible non-markdown files allowed by `CodeExtensions` after its exclusions by filename only, without reading their contents (binary or non-UTF-8 files are still listed by name). Denylisted extensions lose to explicit allows and `"*"`; markdown notes remain searchable regardless of exclusions. After the walk collects tasks, eight or more files are read, parsed, and normalised on standard-library worker threads (`available_parallelism`, capped at the task count) and merged back in walk order, so results are deterministic. Pure-ASCII fields are normalised with a single ASCII lowercase allocation; Unicode fields use NFC plus lowercase.
-- Incremental refresh (`Snapshot::refresh_path` / `Snapshot::refresh_paths`): reconciles reported vault paths without rescanning the tree. Existing markdown files are re-read and replaced by relative path; allowed code files rebuild their filename-only record; non-indexed files and removed paths drop matching entries, with a removed directory pruning its whole subtree. An existing directory returns `RefreshOutcome::NeedsRescan` because files may have been added or removed beneath it, asking the caller to schedule a full background scan while the old snapshot remains usable.
+- Recursive vault scan (`Snapshot::scan` / `Snapshot::scan_with` / `Snapshot::scan_filtered`): reads every `*.md` file case-insensitively under the root using the same visibility rules as the link index. Hidden names starting with `.` are skipped, directory symlinks are followed with a canonical-path visited-set loop guard, dangling symlinks are skipped, and unreadable or non-UTF-8 notes are skipped silently. `scan(root)` stays markdown-only; `scan_with(root, code)` also records the visible non-markdown files allowed by `CodeExtensions` after its exclusions by filename only, without reading their contents (binary or non-UTF-8 files are still listed by name). `scan_filtered(root, code, respect_gitignore)` additionally skips entries matched by `.gitignore` files under the root (nested files and negations supported) via `GitignoreChain`, including ignored directories and their subtrees. Denylisted extensions lose to explicit allows and `"*"`; markdown notes remain searchable regardless of exclusions. After the walk collects tasks, eight or more files are read, parsed, and normalised on standard-library worker threads (`available_parallelism`, capped at the task count) and merged back in walk order, so results are deterministic. Pure-ASCII fields are normalised with a single ASCII lowercase allocation; Unicode fields use NFC plus lowercase.
+- Incremental refresh (`Snapshot::refresh_path` / `Snapshot::refresh_paths` and `refresh_*_filtered`): reconciles reported vault paths without rescanning the tree. Existing markdown files are re-read and replaced by relative path; allowed code files rebuild their filename-only record; non-indexed files and removed paths drop matching entries, with a removed directory pruning its whole subtree. With `respect_gitignore = true`, a reported file that is now matched by `.gitignore` is removed instead of re-added. An existing directory returns `RefreshOutcome::NeedsRescan` because files may have been added or removed beneath it, asking the caller to schedule a full background scan while the old snapshot remains usable.
 - Metadata-only snapshot (`Snapshot::from_index`): copies vault-relative paths, titles, headings, front-matter descriptions, and modification times from a loaded `links::NoteIndex` with zero disk I/O, leaving bodies empty. It contains notes only; code filenames join when the background full scan replaces it. `Snapshot::empty()` is the empty snapshot used while the index is still loading.
 - One read per note into a snapshot record: vault-relative path with `/` separators and filename stem; title and headings in document order from `links::extract`; front-matter `description` parsed with `note_meta::parse_description` (front matter only, avoiding a body word count); body stored as a single owned source string after a valid front-matter block is removed; modification time; and the source line offset of the body. Alongside the original fields, each record stores NFC-normalised, lowercased copies of path, title, headings, description, and the whole body (`body_norm`, whose lines align 1:1 with the body lines), derived once via `normalize()`.
 - One filename-only record per code file allowed after exclusions: vault-relative path, the filename including its extension as the title, modification time, and `is_code = true`; headings, description, and body are empty. A code file's body is never opened, so binary or non-UTF-8 code files are still listable.
@@ -23,7 +23,7 @@ Provides the vault-wide search snapshot and ranking backend for the full-screen 
 ## What it does not handle
 
 - Terminal rendering, query cursor editing, key routing, loading states, or result scrolling. Those live in `src/app/search.rs` and `src/ui/search.rs`.
-- Background scheduling, stale-request rejection, or app-level snapshot retention/refresh policy; the app eagerly emits `Effect::BuildSearch { root, code, request_id }` at startup, the event loop runs `Snapshot::scan_with(&root, &code)` on a dedicated `naskah-search` thread, then delivers `Msg::SearchLoaded`. `Snapshot::from_index` and `Snapshot::empty` let search open before the first scan lands. The app decides when to call `refresh_path`/`refresh_paths` and when to rebuild after `RefreshOutcome::NeedsRescan`.
+- Background scheduling, stale-request rejection, or app-level snapshot retention/refresh policy; the app eagerly emits `Effect::BuildSearch { root, code, respect_gitignore, request_id }` at startup, the event loop runs `Snapshot::scan_filtered(&root, &code, respect_gitignore)` on a dedicated `naskah-search` thread, then delivers `Msg::SearchLoaded`. `Snapshot::from_index` and `Snapshot::empty` let search open before the first scan lands. The app decides when to call `refresh_paths_filtered` and when to rebuild after `RefreshOutcome::NeedsRescan`.
 - Searching note tags or other front-matter keys, link targets, code file bodies or parent paths, current-folder-only filters, fuzzy/token search, regexes, or query syntax.
 - Live updates to an already-open search view; changes seen while search is open are applied when it closes and appear on the next open. Search still does not share the link index scan or parse in one pass.
 - Debouncing or persisting an index.
@@ -53,6 +53,11 @@ pub enum RefreshOutcome {
 impl Snapshot {
     pub fn scan(root: &Path) -> Self;
     pub fn scan_with(root: &Path, code: &CodeExtensions) -> Self;
+    pub fn scan_filtered(
+        root: &Path,
+        code: &CodeExtensions,
+        respect_gitignore: bool,
+    ) -> Self;
     pub fn from_index(index: &NoteIndex) -> Self;
     pub fn empty() -> Self;
     pub fn len(&self) -> usize;
@@ -64,11 +69,25 @@ impl Snapshot {
         path: &Path,
         code: &CodeExtensions,
     ) -> RefreshOutcome;
+    pub fn refresh_path_filtered(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        code: &CodeExtensions,
+        respect_gitignore: bool,
+    ) -> RefreshOutcome;
     pub fn refresh_paths(
         &mut self,
         root: &Path,
         paths: &[PathBuf],
         code: &CodeExtensions,
+    ) -> RefreshOutcome;
+    pub fn refresh_paths_filtered(
+        &mut self,
+        root: &Path,
+        paths: &[PathBuf],
+        code: &CodeExtensions,
+        respect_gitignore: bool,
     ) -> RefreshOutcome;
 }
 
@@ -98,7 +117,7 @@ pub enum BestHit {
 }
 ```
 
-- `Snapshot::scan` reads the full vault once (markdown bodies included, code files excluded); `Snapshot::scan_with` also records the non-markdown files allowed by `code` after exclusions by filename only, without reading their bodies; `Snapshot::from_index` clones metadata from the link index with empty bodies and no disk I/O (notes only); `Snapshot::empty` creates an empty snapshot. `Snapshot::search` trims and normalises the query, returning no results for empty or whitespace-only queries and ranked hits for a positive score. `refresh_path`/`refresh_paths` apply file-level vault changes in place; a `NeedsRescan` result means the caller should rebuild in the background while continuing to use the old snapshot.
+- `Snapshot::scan` reads the full vault once (markdown bodies included, code files excluded); `Snapshot::scan_with` also records the non-markdown files allowed by `code` after exclusions by filename only, without reading their bodies; `Snapshot::scan_filtered` additionally hides `.gitignore`-matched entries when enabled. `Snapshot::from_index` clones metadata from the link index with empty bodies and no disk I/O (notes only); `Snapshot::empty` creates an empty snapshot. `Snapshot::search` trims and normalises the query, returning no results for empty or whitespace-only queries and ranked hits for a positive score. `refresh_path`/`refresh_paths` apply file-level vault changes in place; the `_filtered` variants also drop newly ignored files and the unfiltered versions keep the default `respect_gitignore = false`. A `NeedsRescan` result means the caller should rebuild in the background while continuing to use the old snapshot.
 - `SearchResult::relative` is joined to the vault root to open the result; `path` is the slash-separated vault-relative path used for matching, display, and deterministic tie-breaks. `title_match` and `path_match` are byte ranges of the query match in `title` and `path` when those fields matched. `is_code` distinguishes code filename results from notes; code results only ever have `BestHit::Title` and an empty snippet. `score` is the weighted ranking score.
 - `BestHit::Heading` carries the extracted heading text and the occurrence index among earlier headings with the same text, matching `Reader::scroll_to_heading`. `BestHit::Body` carries the matching source line text and its one-based source line number; landing scrolls to the first rendered line containing the trimmed text.
 - `Snippet::matched` is a byte range in the sanitised `text` when the snippet shows the matching field; context-only snippets leave it `None`.

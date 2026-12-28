@@ -51,6 +51,8 @@ link_opener = ""
 # Theme name. Loads themes/<name>/theme.toml next to this file.
 # Empty or "default" uses the built-in palette.
 theme = ""
+# Hide files and folders matched by .gitignore files under notes_dir.
+respect_gitignore = false
 ```
 
 Naskah also writes a commented reference theme to

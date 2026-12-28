@@ -49,5 +49,13 @@ to mdcat's terminal rendering behaviour.
 - **License texts:** https://opensource.org/license/mit and
   https://www.apache.org/licenses/LICENSE-2.0
 
+## ignore 0.4.35
+
+- **Repository:** [BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep)
+- **Used as:** an unmodified crates.io dependency for `.gitignore` parsing and matching
+- **License:** Unlicense OR MIT
+- **Copyright:** Andrew Gallant <jamslam@gmail.com>
+- **License texts:** https://unlicense.org and https://opensource.org/license/mit
+
 The MIT license covering Naskah's original code does not replace or supersede
 the licenses applicable to third-party components.
