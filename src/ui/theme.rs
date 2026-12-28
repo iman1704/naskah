@@ -429,6 +429,17 @@ impl Theme {
             link_style: Style::default().fg(reader.link),
         }
     }
+
+    /// Syntect theme for the code viewer.
+    ///
+    /// Uses the `[syntax]` table when the theme sets one; without it the
+    /// built-in [`SyntaxTheme::default`] palette applies, matching what the
+    /// reader shows for code blocks.
+    pub fn code_syntax_theme(&self) -> SyntectTheme {
+        self.reader_render_theme()
+            .syntax
+            .unwrap_or_else(|| syntect_theme(&SyntaxTheme::default()))
+    }
 }
 
 fn anstyle_color(color: Color) -> AnstyleColor {

@@ -1,6 +1,6 @@
 //! Directory listing for the note browser.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -8,6 +8,131 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use thiserror::Error;
+
+/// Which non-markdown files the browser lists under `CODE`.
+///
+/// The default is markdown-only: no code files are listed. Extensions are
+/// compared case-insensitively and stored without their leading dot; `*`
+/// shows every visible non-markdown file.
+///
+/// The filter also carries an exclusion list (the `code_extensions_exclude`
+/// config key). An excluded extension is never allowed, even when the
+/// allowlist admits it explicitly or via `*`: the denylist takes precedence
+/// over the allowlist. Excluding `*` hides every code file again. The
+/// exclusion only subtracts from what the allowlist admits, so with an
+/// empty allowlist the filter stays markdown-only regardless of exclusions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeExtensions {
+    all: bool,
+    extensions: BTreeSet<String>,
+    excluded_all: bool,
+    excluded: BTreeSet<String>,
+}
+
+impl CodeExtensions {
+    /// The markdown-only default: no code files are visible.
+    pub fn markdown_only() -> Self {
+        Self::default()
+    }
+
+    /// Build a filter from configured extension names.
+    ///
+    /// Values are trimmed and matched case-insensitively; a leading `.` is
+    /// optional and `*` includes all non-markdown files. Empty values and
+    /// duplicate extensions are ignored.
+    pub fn parse<I, S>(values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::parse_with_exclusions(values, [] as [&str; 0])
+    }
+
+    /// Build a filter from an allowlist plus an exclusion list.
+    ///
+    /// Both sides are normalised like [`Self::parse`]. An excluded
+    /// extension (or `*`) always wins over the allowlist; see the type
+    /// docs. Files without an extension are hidden by an excluded `*`
+    /// but never by a named excluded extension.
+    pub fn parse_with_exclusions<I, S, J, T>(allow: I, exclude: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        J: IntoIterator<Item = T>,
+        T: AsRef<str>,
+    {
+        let (all, extensions) = parse_values(allow);
+        let (excluded_all, excluded) = parse_values(exclude);
+        Self {
+            all,
+            extensions,
+            excluded_all,
+            excluded,
+        }
+    }
+
+    /// Whether no code files are configured (the default).
+    ///
+    /// Exclusions alone do not leave markdown-only mode: with an empty
+    /// allowlist nothing is shown either way.
+    pub fn is_markdown_only(&self) -> bool {
+        !self.all && self.extensions.is_empty()
+    }
+
+    /// Whether `name` is a visible non-markdown file under this filter.
+    ///
+    /// Markdown files are always listed as notes instead, so they never
+    /// match here even if `.md` is configured. A denylisted extension (or
+    /// an excluded `*`) never matches, even when the allowlist admits the
+    /// file. Files without an extension are admitted only by an allowed
+    /// `*` and hidden only by an excluded `*`.
+    pub fn allows(&self, name: &OsStr) -> bool {
+        if is_markdown(name) || self.excluded_all {
+            return false;
+        }
+        let extension = Path::new(name)
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase);
+        if let Some(extension) = &extension
+            && self.excluded.contains(extension)
+        {
+            return false;
+        }
+        if self.all {
+            return true;
+        }
+        extension.is_some_and(|extension| self.extensions.contains(&extension))
+    }
+}
+
+/// Trim, strip leading dots, and lowercase a configured extension value;
+/// `None` for empty values.
+/// Parse configured values into a `*` flag plus a set of normalised
+/// extensions.
+fn parse_values<I, S>(values: I) -> (bool, BTreeSet<String>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut all = false;
+    let mut extensions = BTreeSet::new();
+    for value in values {
+        match normalise(value.as_ref()).as_deref() {
+            Some("*") => all = true,
+            Some(extension) => {
+                extensions.insert(extension.to_owned());
+            }
+            None => {}
+        }
+    }
+    (all, extensions)
+}
+
+fn normalise(value: &str) -> Option<String> {
+    let value = value.trim().trim_start_matches('.').to_ascii_lowercase();
+    (!value.is_empty()).then_some(value)
+}
 
 /// The most recently modified markdown note below a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +169,37 @@ pub struct Entry {
     pub children: Option<ChildCounts>,
 }
 
+/// What kind of item a browser entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Folder,
+    Note,
+    Code,
+}
+
+impl Entry {
+    /// The entry's kind: folders, markdown notes, or non-markdown code/text.
+    pub fn kind(&self) -> EntryKind {
+        if self.is_dir {
+            EntryKind::Folder
+        } else if is_markdown(self.name.as_ref()) {
+            EntryKind::Note
+        } else {
+            EntryKind::Code
+        }
+    }
+
+    /// Whether this is a markdown note.
+    pub fn is_note(&self) -> bool {
+        self.kind() == EntryKind::Note
+    }
+
+    /// Whether this is a visible non-markdown code or text file.
+    pub fn is_code(&self) -> bool {
+        self.kind() == EntryKind::Code
+    }
+}
+
 /// Errors from listing a directory.
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -57,10 +213,21 @@ pub enum BrowserError {
 
 /// List the visible folders and markdown notes directly inside `dir`.
 ///
-/// Hidden names and entries whose metadata cannot be read (including dangling
-/// symlinks) are skipped. Directories come first, then files. Each group is
-/// sorted case-insensitively by name, with the exact name as a tie-breaker.
+/// This is [`list_with`] with the markdown-only default filter.
 pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
+    list_with(dir, &CodeExtensions::markdown_only())
+}
+
+/// List the visible folders, markdown notes, and allowed code files in `dir`.
+///
+/// Hidden names and entries whose metadata cannot be read (including dangling
+/// symlinks) are skipped. Markdown notes are always listed; non-markdown
+/// regular files are listed when `code` allows them. Order matches the
+/// rendered FOLDERS / NOTES / CODE grouping: folders first, then notes, then
+/// code files, so linear cursor movement follows the on-screen order. Each
+/// kind group is sorted case-insensitively by name, with the exact name as a
+/// tie-breaker.
+pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, BrowserError> {
     let read_dir = fs::read_dir(dir).map_err(|source| BrowserError::ReadDir {
         path: dir.to_path_buf(),
         source,
@@ -84,7 +251,7 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
             continue;
         };
         let is_dir = metadata.is_dir();
-        if !is_dir && !(metadata.is_file() && is_markdown(&name)) {
+        if !is_dir && !(metadata.is_file() && (is_markdown(&name) || code.allows(&name))) {
             continue;
         }
 
@@ -98,20 +265,13 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
         });
     }
 
-    for entry in &mut entries {
-        if entry.is_dir {
-            let mut visited = HashSet::new();
-            let scan = scan_folder(&entry.path, &mut visited);
-            entry.preview = scan.newest.map(|note| NotePreview {
-                title: note.title,
-                modified: note.modified,
-            });
-            entry.children = Some(scan.children);
-        }
-    }
-
-    entries
-        .sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase(), entry.name.clone()));
+    entries.sort_by_cached_key(|entry| {
+        (
+            kind_rank(entry),
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
+    });
 
     Ok(entries)
 }
@@ -124,13 +284,37 @@ struct NewestNote {
 }
 
 /// What a recursive folder walk finds for one directory.
-struct FolderScan {
+#[derive(Debug, Clone)]
+pub struct FolderScan {
+    /// Latest markdown note anywhere below the folder.
+    pub preview: Option<NotePreview>,
+    /// Direct visible children counts.
+    pub children: ChildCounts,
+}
+
+/// Walk a folder subtree to find its newest note and direct child counts.
+///
+/// This is the recursive work `list` used to do inline; callers should run it
+/// off the startup path and merge the result into the entry.
+pub fn folder_scan(dir: &Path) -> FolderScan {
+    let mut visited = HashSet::new();
+    let scan = scan_folder(dir, &mut visited);
+    FolderScan {
+        preview: scan.newest.map(|note| NotePreview {
+            title: note.title,
+            modified: note.modified,
+        }),
+        children: scan.children,
+    }
+}
+
+struct FolderScanInner {
     newest: Option<NewestNote>,
     children: ChildCounts,
 }
 
-fn scan_folder(dir: &Path, visited: &mut HashSet<PathBuf>) -> FolderScan {
-    let mut scan = FolderScan {
+fn scan_folder(dir: &Path, visited: &mut HashSet<PathBuf>) -> FolderScanInner {
+    let mut scan = FolderScanInner {
         newest: None,
         children: ChildCounts::default(),
     };
@@ -195,6 +379,15 @@ fn note_title(name: &OsStr) -> String {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_string_lossy().into_owned())
+}
+
+/// Sort rank matching the rendered section order: folders, notes, then code.
+fn kind_rank(entry: &Entry) -> u8 {
+    match entry.kind() {
+        EntryKind::Folder => 0,
+        EntryKind::Note => 1,
+        EntryKind::Code => 2,
+    }
 }
 
 fn is_markdown(name: &OsStr) -> bool {

@@ -1,4 +1,4 @@
-//! Grouped folder and note list with cursor, dates, and empty state.
+//! Grouped folder, note, and code list with cursor, dates, and empty state.
 
 use std::path::Path;
 
@@ -95,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         return;
     }
     if app.entries.is_empty() {
-        draw_empty(frame, theme, area);
+        draw_empty(frame, app, theme, area);
         return;
     }
 
@@ -136,10 +136,13 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 }
 
 fn section_count(app: &App, section: Section) -> usize {
-    let want_dir = matches!(section, Section::Folders);
     app.entries
         .iter()
-        .filter(|entry| entry.is_dir == want_dir)
+        .filter(|entry| match section {
+            Section::Folders => entry.is_dir,
+            Section::Notes => entry.is_note(),
+            Section::Code => entry.is_code(),
+        })
         .count()
 }
 
@@ -207,21 +210,47 @@ fn draw_entry(frame: &mut Frame, context: &RowContext<'_>, index: usize, area: R
     } else {
         muted_style
     };
+    let is_code = entry.is_code();
 
     // The cursor owns the first gutter cell. Its glyph fills the second cell
     // unless a selection or clipboard marker is there. A marker also keeps a
-    // non-cursor row's first cell, dropping that row's glyph.
-    let (first, first_style, second, second_style) = if is_cursor {
-        match state {
-            Some(marker) => ("▌", rail_style, marker, rail_style),
-            None => ("▌", rail_style, glyph, glyph_style),
+    // non-cursor row's first cell, dropping that row's glyph. Code rows use a
+    // two-cell `</` glyph: the cursor row borrows one of the two trailing
+    // offset cells so titles stay in the same column.
+    let mut spans: Vec<Span<'_>> = Vec::with_capacity(10);
+    match (is_cursor, state, is_code) {
+        (true, Some(marker), _) => {
+            spans.push(Span::styled("▌", rail_style));
+            spans.push(Span::styled(marker, rail_style));
+            spans.push(Span::styled("  ", base));
         }
-    } else {
-        match state {
-            Some(marker) => (marker, marker_style, " ", marker_style),
-            None => (glyph, glyph_style, " ", base),
+        (true, None, true) => {
+            spans.push(Span::styled("▌", rail_style));
+            spans.push(Span::styled("<", glyph_style));
+            spans.push(Span::styled("/", glyph_style));
+            spans.push(Span::styled(" ", base));
         }
-    };
+        (true, None, false) => {
+            spans.push(Span::styled("▌", rail_style));
+            spans.push(Span::styled(glyph, glyph_style));
+            spans.push(Span::styled("  ", base));
+        }
+        (false, Some(marker), _) => {
+            spans.push(Span::styled(marker, marker_style));
+            spans.push(Span::styled(" ", marker_style));
+            spans.push(Span::styled("  ", base));
+        }
+        (false, None, true) => {
+            spans.push(Span::styled("<", glyph_style));
+            spans.push(Span::styled("/", glyph_style));
+            spans.push(Span::styled("  ", base));
+        }
+        (false, None, false) => {
+            spans.push(Span::styled(glyph, glyph_style));
+            spans.push(Span::styled(" ", base));
+            spans.push(Span::styled("  ", base));
+        }
+    }
 
     if is_cursor {
         let tint = Rect {
@@ -242,7 +271,7 @@ fn draw_entry(frame: &mut Frame, context: &RowContext<'_>, index: usize, area: R
     let title = text::truncate_right(&full_title, left_width);
     let title_width = UnicodeWidthStr::width(title.as_str());
 
-    let description = if columns.descriptions && !entry.is_dir {
+    let description = if columns.descriptions && entry.is_note() {
         app.note_meta
             .cached(&entry.path)
             .and_then(|meta| meta.description.as_deref())
@@ -263,12 +292,7 @@ fn draw_entry(frame: &mut Frame, context: &RowContext<'_>, index: usize, area: R
     let padding = (area.width as usize).saturating_sub(used);
     let secondary_style = if is_cursor { base } else { muted_style };
 
-    let mut spans = vec![
-        Span::styled(first, first_style),
-        Span::styled(second, second_style),
-        Span::styled("  ", base),
-        Span::styled(title, title_style),
-    ];
+    spans.push(Span::styled(title, title_style));
     if let Some(description) = description {
         spans.push(Span::styled("  ", base));
         spans.push(Span::styled(description, secondary_style));
@@ -281,9 +305,14 @@ fn draw_entry(frame: &mut Frame, context: &RowContext<'_>, index: usize, area: R
     frame.render_widget(Line::from(spans), area);
 }
 
-fn draw_empty(frame: &mut Frame, theme: &Theme, area: Rect) {
+fn draw_empty(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let message = if app.code_extensions.is_markdown_only() {
+        "no markdown notes here — "
+    } else {
+        "no notes or code files here — "
+    };
     let line = Line::from(vec![
-        Span::styled("no markdown notes here — ", theme.empty()),
+        Span::styled(message, theme.empty()),
         Span::styled("a new note", theme.empty_key()),
         Span::styled(" · ", theme.empty()),
         Span::styled("A new folder", theme.empty_key()),
@@ -303,7 +332,7 @@ fn entry_state(app: &App, index: usize, entry: &Entry) -> Option<&'static str> {
 }
 
 fn entry_title(entry: &Entry) -> String {
-    if entry.is_dir {
+    if !entry.is_note() {
         return entry.name.clone();
     }
 

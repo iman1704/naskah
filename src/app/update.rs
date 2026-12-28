@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{App, Effect, Msg, reading_height, reading_width};
 use crate::browser::Entry;
+use crate::code::{self, CodeViewer};
 use crate::reader::Reader;
 
 impl App {
@@ -75,6 +76,9 @@ impl App {
         }
         if self.reader.is_some() {
             return self.handle_reader_key(key);
+        }
+        if self.code_view.is_some() {
+            return self.handle_code_key(key);
         }
         if self.prompt.is_some() {
             return self.handle_prompt_key(key);
@@ -177,9 +181,33 @@ impl App {
                 path,
                 reselect: None,
             }]
+        } else if entry.is_code() {
+            self.open_code(&path);
+            Vec::new()
         } else {
             self.open_reader(&path);
             Vec::new()
+        }
+    }
+
+    /// Read a code or text file into the read-only viewer. Unreadable,
+    /// binary/non-UTF-8, or over-cap files stay in the browser and report in
+    /// the message row.
+    pub(super) fn open_code(&mut self, path: &Path) {
+        match CodeViewer::open(
+            path,
+            code::content_height(self.terminal_height),
+            &self.theme,
+        ) {
+            Ok(viewer) => {
+                self.code_view = Some(viewer);
+                self.status = None;
+                self.error = None;
+            }
+            Err(error) => {
+                self.status = None;
+                self.error = Some(error.to_string());
+            }
         }
     }
 
@@ -320,6 +348,52 @@ impl App {
             KeyCode::PageUp => reader.page_by(-1),
             KeyCode::Char('g') | KeyCode::Home => reader.top(),
             KeyCode::Char('G') | KeyCode::End => reader.bottom(),
+            _ => {}
+        }
+
+        Vec::new()
+    }
+
+    /// Code viewer keys: movement scrolls the highlighted file; `e` edits it
+    /// in the external editor and returns to the viewer reloaded at the same
+    /// position; `q`/`esc`/`h`/`left` return to the browser with the cursor
+    /// unchanged. Digits and `t` are ignored; Ctrl-C still quits. A shown
+    /// `error` clears on the next non-quit key.
+    fn handle_code_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return Vec::new();
+        }
+
+        if matches!(
+            key.code,
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left
+        ) {
+            self.code_view = None;
+            return Vec::new();
+        }
+
+        self.error = None;
+        if matches!(key.code, KeyCode::Char('e')) && key.modifiers.is_empty() {
+            let Some(viewer) = self.code_view.as_ref() else {
+                return Vec::new();
+            };
+            return vec![Effect::OpenEditor {
+                path: viewer.path().to_path_buf(),
+            }];
+        }
+
+        let Some(viewer) = self.code_view.as_mut() else {
+            return Vec::new();
+        };
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => viewer.scroll_by(1),
+            KeyCode::Char('k') | KeyCode::Up => viewer.scroll_by(-1),
+            KeyCode::PageDown => viewer.page_by(1),
+            KeyCode::PageUp => viewer.page_by(-1),
+            KeyCode::Char('g') | KeyCode::Home => viewer.top(),
+            KeyCode::Char('G') | KeyCode::End => viewer.bottom(),
             _ => {}
         }
 

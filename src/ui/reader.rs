@@ -1,5 +1,7 @@
 //! Reader screen: a centered markdown column with a header and help row.
 
+use std::path::Path;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -80,12 +82,20 @@ pub fn draw(
     }
 }
 
-fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
+/// Draw the shared reader chrome header: the brand, a home-shortened
+/// left-truncated path, and the right-aligned scroll percentage.
+pub(crate) fn draw_header_bar(
+    frame: &mut Frame,
+    file_path: &Path,
+    scroll_percent: u16,
+    theme: &Theme,
+    area: Rect,
+) {
     if area.width == 0 {
         return;
     }
 
-    let percent = format!("{}%", reader.percent());
+    let percent = format!("{scroll_percent}%");
     let percent_width = UnicodeWidthStr::width(percent.as_str()) as u16;
     let show_percent = area.width > percent_width + PERCENT_GAP;
     let left_width = if show_percent {
@@ -97,7 +107,7 @@ fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
     let brand_width = UnicodeWidthStr::width(BRAND) as u16;
     let gap = if left_width > brand_width + 2 { 2 } else { 0 };
     let path_width = left_width.saturating_sub(brand_width + gap) as usize;
-    let path = text::truncate_left(&text::display_path(reader.path()), path_width);
+    let path = text::truncate_left(&text::display_path(file_path), path_width);
 
     let mut spans = vec![Span::styled(BRAND, theme.brand())];
     if !path.is_empty() {
@@ -127,6 +137,10 @@ fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
             percent_area,
         );
     }
+}
+
+fn draw_header(frame: &mut Frame, reader: &Reader, theme: &Theme, area: Rect) {
+    draw_header_bar(frame, reader.path(), reader.percent(), theme, area);
 }
 
 fn draw_content(frame: &mut Frame, reader: &mut Reader, area: Rect) {

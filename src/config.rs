@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::browser::CodeExtensions;
 use crate::ui::theme::{Theme, ThemeError};
 
 const EXAMPLE_THEME: &str = include_str!("../themes/example/theme.toml");
@@ -36,6 +37,17 @@ link_opener = \"\"
 # Theme name. Loads themes/<name>/theme.toml next to this file. Empty or
 # \"default\" uses the built-in palette.
 theme = \"\"
+
+# File extensions shown under CODE in the browser. Empty lists markdown notes
+# only. Leading dots are optional and extensions are case-insensitive; \"*\"
+# shows every non-hidden non-markdown file.
+code_extensions = []
+
+# Extensions hidden from CODE even when code_extensions allows them. The
+# denylist takes precedence over the allowlist (including \"*\"); \"*\" here
+# hides every code file. Same syntax as code_extensions. Markdown notes are
+# never affected.
+code_extensions_exclude = []
 ";
 
 /// Raw TOML values. Unknown keys are ignored.
@@ -50,6 +62,8 @@ struct RawConfig {
     wikilinks: bool,
     link_opener: String,
     theme: String,
+    code_extensions: Vec<String>,
+    code_extensions_exclude: Vec<String>,
 }
 
 impl Default for RawConfig {
@@ -61,6 +75,8 @@ impl Default for RawConfig {
             wikilinks: true,
             link_opener: String::new(),
             theme: String::new(),
+            code_extensions: Vec::new(),
+            code_extensions_exclude: Vec::new(),
         }
     }
 }
@@ -85,6 +101,10 @@ pub struct Config {
     pub link_opener: Option<String>,
     /// Active color theme, loaded once from `themes/<name>/theme.toml`.
     pub theme: Theme,
+    /// Non-markdown file extensions shown under `CODE`, minus the
+    /// `code_extensions_exclude` denylist (which takes precedence); an empty
+    /// allowlist means markdown-only browsing.
+    pub code_extensions: CodeExtensions,
 }
 
 impl Config {
@@ -120,6 +140,8 @@ impl Config {
             wikilinks,
             link_opener,
             theme,
+            code_extensions,
+            code_extensions_exclude,
         } = read_or_create(path)?;
 
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -148,6 +170,10 @@ impl Config {
             wikilinks,
             link_opener,
             theme: Theme::load(config_dir, &theme)?,
+            code_extensions: CodeExtensions::parse_with_exclusions(
+                code_extensions,
+                code_extensions_exclude,
+            ),
         })
     }
 }

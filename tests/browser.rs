@@ -85,6 +85,21 @@ fn preview_title(entry: &browser::Entry) -> Option<&str> {
     entry.preview.as_ref().map(|preview| preview.title.as_str())
 }
 
+/// List with folder previews/children filled in, the way the app's
+/// background scan does it: listings stay shallow, folder decoration is a
+/// separate `folder_scan` per folder.
+fn list_with_scans(dir: &std::path::Path) -> Vec<browser::Entry> {
+    let mut entries = browser::list(dir).expect("list directory");
+    for entry in &mut entries {
+        if entry.is_dir {
+            let scan = browser::folder_scan(&entry.path);
+            entry.preview = scan.preview;
+            entry.children = Some(scan.children);
+        }
+    }
+    entries
+}
+
 #[test]
 fn folder_preview_is_the_newest_markdown_note_at_any_depth() {
     use std::time::{Duration, SystemTime};
@@ -104,7 +119,7 @@ fn folder_preview_is_the_newest_markdown_note_at_any_depth() {
     fs::create_dir(dir.join("empty")).expect("create empty folder");
     fs::write(dir.join("top.md"), "note").expect("write top note");
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = list_with_scans(dir);
     let docs = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -130,7 +145,7 @@ fn folder_preview_is_the_newest_markdown_note_at_any_depth() {
     );
 
     write_note_at(&dir.join("docs/old.md"), base + Duration::from_secs(50));
-    let entries = browser::list(dir).expect("list directory again");
+    let entries = list_with_scans(dir);
     let docs = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -160,7 +175,7 @@ fn folder_preview_skips_hidden_names() {
         base + Duration::from_secs(90),
     );
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = list_with_scans(dir);
     let docs = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -183,7 +198,7 @@ fn folder_preview_breaks_mtime_ties_by_path() {
     write_note_at(&dir.join("docs/a.md"), modified);
     write_note_at(&dir.join("docs/nested/c.md"), modified);
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = list_with_scans(dir);
     let docs = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -214,7 +229,19 @@ fn folder_preview_skips_unreadable_subtrees() {
         return;
     }
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = {
+        let mut entries = browser::list(dir).expect("list directory");
+        // Scan while locked, like the background worker would see it.
+        let docs_path = dir.join("docs");
+        for entry in &mut entries {
+            if entry.path == docs_path {
+                let scan = browser::folder_scan(&entry.path);
+                entry.preview = scan.preview;
+                entry.children = Some(scan.children);
+            }
+        }
+        entries
+    };
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock subtree");
     let docs = entries
         .iter()
@@ -236,7 +263,7 @@ fn folder_preview_survives_symlinked_directory_loops() {
     symlink(dir.join("docs"), dir.join("docs/sub/loop")).expect("link directory loop");
     symlink(dir.join("docs"), dir.join("linked")).expect("link directory");
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = list_with_scans(dir);
     let docs = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -263,7 +290,7 @@ fn folder_children_are_direct_and_visible_only() {
     fs::write(docs.join(".hidden.md"), "note").expect("write hidden note");
     fs::write(docs.join("sub/nested.md"), "note").expect("write nested note");
 
-    let entries = browser::list(dir).expect("list directory");
+    let entries = list_with_scans(dir);
     let docs_entry = entries
         .iter()
         .find(|entry| entry.name == "docs")
@@ -281,7 +308,7 @@ fn folder_children_are_direct_and_visible_only() {
             .all(|entry| entry.is_dir || entry.children.is_none())
     );
 
-    let children = browser::list(&docs).expect("list docs");
+    let children = list_with_scans(&docs);
     assert_eq!(
         children
             .iter()
@@ -303,5 +330,131 @@ fn folder_children_are_direct_and_visible_only() {
             folders: 0,
             notes: 0
         })
+    );
+}
+
+#[test]
+fn code_files_are_hidden_by_default_and_filtered_by_extension() {
+    use naskah::browser::{CodeExtensions, EntryKind};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::create_dir(dir.join("docs")).expect("create docs");
+    fs::write(dir.join("note.md"), "note").expect("write note");
+    fs::write(dir.join("main.py"), "print('hi')").expect("write py");
+    fs::write(dir.join("config.toml"), "key = 1").expect("write toml");
+    fs::write(dir.join("image.png"), "png").expect("write png");
+    fs::write(dir.join(".hidden.py"), "hidden").expect("write hidden");
+
+    let default_entries = browser::list(dir).expect("default list");
+    let names: Vec<&str> = default_entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["docs", "note.md"]);
+
+    let filter = CodeExtensions::parse(["PY", ".toml", "", ".md"]);
+    assert!(!filter.is_markdown_only());
+    assert!(!filter.allows(std::ffi::OsStr::new("note.md")));
+    let entries = browser::list_with(dir, &filter).expect("filtered list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["docs", "note.md", "config.toml", "main.py"]);
+    assert_eq!(entries[0].kind(), EntryKind::Folder);
+    assert_eq!(entries[1].kind(), EntryKind::Note);
+    assert_eq!(entries[2].kind(), EntryKind::Code);
+    assert_eq!(entries[3].kind(), EntryKind::Code);
+    assert!(!entries.iter().any(|entry| entry.name == "image.png"));
+    assert!(!entries.iter().any(|entry| entry.name == ".hidden.py"));
+}
+
+#[test]
+fn star_extension_lists_every_visible_non_markdown_file() {
+    use naskah::browser::{CodeExtensions, EntryKind};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::write(dir.join("note.md"), "note").expect("write note");
+    fs::write(dir.join("main.py"), "print('hi')").expect("write py");
+    fs::write(dir.join("README"), "plain").expect("write README");
+    fs::write(dir.join("image.png"), "png").expect("write png");
+    fs::write(dir.join(".hidden"), "hidden").expect("write hidden");
+
+    let filter = CodeExtensions::parse(["*"]);
+    assert!(filter.allows(std::ffi::OsStr::new("main.py")));
+    assert!(!filter.allows(std::ffi::OsStr::new("note.md")));
+    let entries = browser::list_with(dir, &filter).expect("star list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["note.md", "image.png", "main.py", "README"]);
+    assert_eq!(entries[0].kind(), EntryKind::Note);
+    assert_eq!(entries[1].kind(), EntryKind::Code);
+}
+
+#[test]
+fn excluded_extensions_are_hidden_even_when_allowed() {
+    use naskah::browser::CodeExtensions;
+    use std::ffi::OsStr;
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::write(dir.join("note.md"), "note").expect("write note");
+    fs::write(dir.join("main.py"), "print('hi')").expect("write py");
+    fs::write(dir.join("lib.rs"), "fn main() {}").expect("write rs");
+    fs::write(dir.join("image.png"), "png").expect("write png");
+    fs::write(dir.join("README"), "plain").expect("write README");
+
+    // Denylist beats an explicit allowlist entry (same parsing rules).
+    let filter = CodeExtensions::parse_with_exclusions(["py", "rs"], [".PY"]);
+    assert!(filter.allows(OsStr::new("lib.rs")));
+    assert!(!filter.allows(OsStr::new("main.py")));
+    assert!(!filter.allows(OsStr::new("MAIN.PY")));
+    let entries = browser::list_with(dir, &filter).expect("filtered list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["note.md", "lib.rs"]);
+
+    // Denylist beats "*"; extensionless files survive a named exclusion.
+    let filter = CodeExtensions::parse_with_exclusions(["*"], ["png"]);
+    assert!(filter.allows(OsStr::new("main.py")));
+    assert!(filter.allows(OsStr::new("README")));
+    assert!(!filter.allows(OsStr::new("image.png")));
+    let entries = browser::list_with(dir, &filter).expect("filtered list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["note.md", "lib.rs", "main.py", "README"]);
+
+    // Excluding "*" hides every code file, markdown notes unaffected.
+    let filter = CodeExtensions::parse_with_exclusions(["*"], ["*"]);
+    assert!(!filter.allows(OsStr::new("main.py")));
+    assert!(!filter.allows(OsStr::new("README")));
+    let entries = browser::list_with(dir, &filter).expect("filtered list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["note.md"]);
+
+    // Exclusions alone stay markdown-only: they never widen the allowlist.
+    let filter = CodeExtensions::parse_with_exclusions::<_, &str, _, &str>([], ["py"]);
+    assert!(filter.is_markdown_only());
+    assert!(!filter.allows(OsStr::new("lib.rs")));
+}
+
+#[test]
+fn folder_scans_stay_markdown_only_when_code_files_exist() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_note_at(&dir.join("docs/note.md"), base + Duration::from_secs(10));
+    write_note_at(&dir.join("docs/main.py"), base + Duration::from_secs(90));
+
+    let scan = browser::folder_scan(&dir.join("docs"));
+
+    assert_eq!(
+        scan.preview.as_ref().map(|p| p.title.as_str()),
+        Some("note")
+    );
+    assert_eq!(
+        scan.children,
+        browser::ChildCounts {
+            folders: 0,
+            notes: 1
+        }
     );
 }

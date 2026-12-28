@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod browser;
+pub mod code;
 pub mod config;
 pub mod editor;
 pub mod error;

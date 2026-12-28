@@ -41,10 +41,11 @@ fn run() -> Result<(), Error> {
     ensure_terminal()?;
 
     let config = config::Config::load()?;
-    let entries = browser::list(&config.notes_dir)?;
+    let entries = browser::list_with(&config.notes_dir, &config.code_extensions)?;
     let wikilinks = config.wikilinks;
     let mut app = App::new(config.notes_dir, entries);
     app.set_wikilinks(wikilinks);
+    app.code_extensions = config.code_extensions;
     app.theme = config.theme;
     app.images.set_fetch_remote(config.fetch_remote_images);
     let editor_command = config.editor;
@@ -402,9 +403,9 @@ fn rewatch(
     changed | sync_note_watch(app, watcher)
 }
 
-/// Keep the file watch on the open note and drop it when the reader closes.
-/// Failures surface in the message row; the directory watch keeps running.
-/// Returns whether the app state changed.
+/// Keep the file watch on the open note or code file and drop it when the
+/// reader/viewer closes. Failures surface in the message row; the directory
+/// watch keeps running. Returns whether the app state changed.
 fn sync_note_watch(app: &mut App, watcher: &mut Option<FolderWatcher>) -> bool {
     let Some(active) = watcher.as_mut() else {
         return false;
@@ -412,7 +413,12 @@ fn sync_note_watch(app: &mut App, watcher: &mut Option<FolderWatcher>) -> bool {
     let wanted = app
         .reader
         .as_ref()
-        .map(|reader| reader.path().to_path_buf());
+        .map(|reader| reader.path().to_path_buf())
+        .or_else(|| {
+            app.code_view
+                .as_ref()
+                .map(|viewer| viewer.path().to_path_buf())
+        });
     if active.watched_note() == wanted.as_deref() {
         return false;
     }

@@ -163,3 +163,19 @@ fn trash_dir_falls_back_to_home() {
         home.path().join(".local/share/naskah/trash")
     );
 }
+
+#[test]
+fn rename_preserves_code_extensions() {
+    let dir = dir();
+    let source = dir.path().join("main.py");
+    fs::write(&source, "print('hi')").expect("write source");
+
+    let renamed = files::rename(&source, "app").expect("rename code");
+
+    assert_eq!(renamed, dir.path().join("app.py"));
+    assert!(!source.exists());
+    let same = files::rename(&renamed, "app.py").expect("unchanged code name");
+    assert_eq!(same, renamed);
+    let ext = files::rename(&renamed, "tool.rs").expect("rename with supplied extension");
+    assert_eq!(ext, dir.path().join("tool.rs.py"));
+}

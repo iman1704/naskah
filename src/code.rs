@@ -1,0 +1,590 @@
+//! Read-only code and text viewer: capped UTF-8 reads, syntax highlighting,
+//! and scroll state.
+//!
+//! Files are read synchronously when opened. Anything that is not regular
+//! readable UTF-8 text, or exceeds the byte or line cap, is rejected with a
+//! typed error and never rendered. Highlighting uses syntect's default syntax
+//! set, loaded lazily on the first open, and the active theme's `[syntax]`
+//! palette (falling back to the built-in syntax palette when unset).
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{FontStyle, Style as SyntectStyle, Theme as SyntectTheme};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+use thiserror::Error;
+use unicode_width::UnicodeWidthChar;
+
+use crate::ui::theme::Theme;
+
+/// Rows reserved for the viewer header, footer rule, and help row.
+pub const CHROME_ROWS: u16 = 3;
+
+/// Largest file the viewer reads, in bytes.
+pub const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Largest number of lines the viewer reads.
+pub const MAX_LINES: usize = 100_000;
+
+/// Tab stop width in terminal cells.
+pub const TAB_WIDTH: usize = 4;
+
+/// Largest scrollable content height, in rows, for a fullscreen `height`.
+pub fn content_height(height: u16) -> usize {
+    height.saturating_sub(CHROME_ROWS) as usize
+}
+
+/// Size and modification time of a file when it was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// Errors from opening or reloading a code file.
+#[derive(Debug, Error)]
+pub enum CodeError {
+    #[error("could not read {}: {source}", .path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("{} is too large to read", .path.display())]
+    TooLarge { path: PathBuf },
+
+    #[error("{} has too many lines to read", .path.display())]
+    TooManyLines { path: PathBuf },
+
+    #[error("{} is not UTF-8 text", .path.display())]
+    NotText { path: PathBuf },
+}
+
+/// A code or text file loaded into the read-only viewer.
+pub struct CodeViewer {
+    path: PathBuf,
+    lines: Vec<Line<'static>>,
+    stamp: Option<FileStamp>,
+    syntax: Option<&'static SyntaxReference>,
+    render_theme: SyntectTheme,
+    viewport: usize,
+    scroll: usize,
+}
+
+impl std::fmt::Debug for CodeViewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeViewer")
+            .field("path", &self.path)
+            .field("lines", &self.lines.len())
+            .field("viewport", &self.viewport)
+            .field("scroll", &self.scroll)
+            .finish()
+    }
+}
+
+/// Text read from disk with tab-expanded lines and its file stamp.
+struct LoadedText {
+    lines: Vec<String>,
+    stamp: Option<FileStamp>,
+}
+
+/// Read `path` with the byte, binary, UTF-8, and line caps applied.
+fn load_text(path: &Path) -> Result<LoadedText, CodeError> {
+    let metadata = fs::metadata(path).map_err(|source| CodeError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(CodeError::Read {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+        });
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err(CodeError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let file = File::open(path).map_err(|source| CodeError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| CodeError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(CodeError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(CodeError::NotText {
+            path: path.to_path_buf(),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| CodeError::NotText {
+        path: path.to_path_buf(),
+    })?;
+
+    let source_lines: Vec<&str> = text.lines().collect();
+    if source_lines.len() > MAX_LINES {
+        return Err(CodeError::TooManyLines {
+            path: path.to_path_buf(),
+        });
+    }
+    let stamp = file_stamp(path);
+    Ok(LoadedText {
+        lines: source_lines
+            .into_iter()
+            .map(expand_tabs)
+            .collect::<Vec<_>>(),
+        stamp,
+    })
+}
+
+/// The default syntect syntax set, loaded once on first use.
+fn syntax_set() -> &'static SyntaxSet {
+    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+/// Look up a syntax by file name/extension, falling back to a first-line
+/// match; unknown or unreadable paths simply return `None` (plain text).
+fn find_syntax(path: &Path) -> Option<&'static SyntaxReference> {
+    syntax_set().find_syntax_for_file(path).ok().flatten()
+}
+
+/// Expand tabs to [`TAB_WIDTH`] space stops, counting display columns.
+fn expand_tabs(line: &str) -> String {
+    if !line.contains('\t') {
+        return line.to_owned();
+    }
+    let mut expanded = String::with_capacity(line.len() + 8);
+    let mut column = 0usize;
+    for character in line.chars() {
+        if character == '\t' {
+            let spaces = TAB_WIDTH - column % TAB_WIDTH;
+            expanded.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        } else {
+            expanded.push(character);
+            column += UnicodeWidthChar::width(character).unwrap_or(0);
+        }
+    }
+    expanded
+}
+
+/// Highlight tab-expanded lines into ratatui lines.
+///
+/// Without a matching syntax every line is plain text in the syntax theme's
+/// text color, never an error.
+fn highlight(
+    lines: &[String],
+    syntax: Option<&SyntaxReference>,
+    theme: &SyntectTheme,
+) -> Vec<Line<'static>> {
+    let plain = plain_style(theme);
+    let Some(syntax) = syntax else {
+        return lines
+            .iter()
+            .map(|line| Line::from(Span::styled(line.clone(), plain)))
+            .collect();
+    };
+
+    let set = syntax_set();
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    lines
+        .iter()
+        .map(|line| {
+            let mut source = String::with_capacity(line.len() + 1);
+            source.push_str(line);
+            source.push('\n');
+            match highlighter.highlight_line(&source, set) {
+                Ok(regions) => {
+                    let spans: Vec<Span<'static>> = regions
+                        .into_iter()
+                        .filter_map(|(style, text)| {
+                            let text = text.strip_suffix('\n').unwrap_or(text);
+                            (!text.is_empty())
+                                .then(|| Span::styled(text.to_owned(), syntect_style(style)))
+                        })
+                        .collect();
+                    Line::from(spans)
+                }
+                Err(_) => Line::from(Span::styled(line.clone(), plain)),
+            }
+        })
+        .collect()
+}
+
+/// Convert a syntect highlight style to a ratatui style.
+fn syntect_style(style: SyntectStyle) -> Style {
+    let mut out = Style::default().fg(Color::Rgb(
+        style.foreground.r,
+        style.foreground.g,
+        style.foreground.b,
+    ));
+    if style.font_style.contains(FontStyle::BOLD) {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.font_style.contains(FontStyle::ITALIC) {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if style.font_style.contains(FontStyle::UNDERLINE) {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    out
+}
+
+/// Plain text style in the syntax theme's text color.
+fn plain_style(theme: &SyntectTheme) -> Style {
+    theme
+        .settings
+        .foreground
+        .map_or_else(Style::default, |color| {
+            Style::default().fg(Color::Rgb(color.r, color.g, color.b))
+        })
+}
+
+impl CodeViewer {
+    /// Read `path` for a reading area `viewport` rows tall using `theme`.
+    ///
+    /// Returns an error for unreadable, binary/non-UTF-8, or over-cap files.
+    pub fn open(path: &Path, viewport: usize, theme: &Theme) -> Result<Self, CodeError> {
+        let syntax = find_syntax(path);
+        let render_theme = theme.code_syntax_theme();
+        let loaded = load_text(path)?;
+        let lines = highlight(&loaded.lines, syntax, &render_theme);
+        Ok(Self {
+            path: path.to_path_buf(),
+            lines,
+            stamp: loaded.stamp,
+            syntax,
+            render_theme,
+            viewport,
+            scroll: 0,
+        })
+    }
+
+    /// Path of the file being viewed.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Highlighted, tab-expanded lines ready to render.
+    pub fn lines(&self) -> &[Line<'static>] {
+        &self.lines
+    }
+
+    /// First visible line.
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// Largest valid scroll offset, or zero when the file fits on screen.
+    pub fn max_scroll(&self) -> usize {
+        self.lines.len().saturating_sub(self.viewport)
+    }
+
+    /// Scroll position as a whole percentage. A file that fits reads as 100%.
+    pub fn percent(&self) -> u16 {
+        let max = self.max_scroll();
+        if max == 0 {
+            100
+        } else {
+            ((self.scroll as u32 * 100 + max as u32 / 2) / max as u32) as u16
+        }
+    }
+
+    /// Update the drawing width and viewport height, clamping the scroll.
+    ///
+    /// Lines never wrap: `width` is applied by clipping at draw time, so a
+    /// resize only changes how many lines fit and keeps the scroll offset.
+    pub fn resize(&mut self, _width: u16, viewport: usize) {
+        self.viewport = viewport;
+        self.clamp();
+    }
+
+    /// Re-read the file when its stamp changed since the last load.
+    ///
+    /// Returns `Ok(true)` when the content reloaded, `Ok(false)` when the
+    /// stamp is unchanged, and `Err` when the file is now unreadable or over
+    /// cap; on error the previous content is kept.
+    pub fn reload_if_changed(&mut self) -> Result<bool, CodeError> {
+        let current = file_stamp(&self.path);
+        if current.is_some() && current == self.stamp {
+            return Ok(false);
+        }
+        self.reload().map(|()| true)
+    }
+
+    /// Re-read the file from disk, keeping the scroll offset clamped to the
+    /// new content.
+    ///
+    /// On error the previous content stays in place and the error is
+    /// returned to the caller.
+    pub fn reload(&mut self) -> Result<(), CodeError> {
+        let loaded = load_text(&self.path)?;
+        let lines = highlight(&loaded.lines, self.syntax, &self.render_theme);
+        self.lines = lines;
+        self.stamp = loaded.stamp;
+        self.clamp();
+        Ok(())
+    }
+
+    /// Scroll by a number of rendered lines.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let next = if delta < 0 {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll.saturating_add(delta as usize)
+        };
+        self.scroll = next.min(self.max_scroll());
+    }
+
+    /// Scroll by a number of viewport pages.
+    pub fn page_by(&mut self, pages: isize) {
+        self.scroll_by(pages.saturating_mul(self.viewport.max(1) as isize));
+    }
+
+    /// Jump to the first line.
+    pub fn top(&mut self) {
+        self.scroll = 0;
+    }
+
+    /// Jump to the last page of lines.
+    pub fn bottom(&mut self) {
+        self.scroll = self.max_scroll();
+    }
+
+    /// Jump to a specific line, clamped to the scrollable range.
+    pub fn scroll_to(&mut self, scroll: usize) {
+        self.scroll = scroll.min(self.max_scroll());
+    }
+
+    fn clamp(&mut self) {
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::ui::theme::{SyntaxTheme, Theme};
+
+    #[test]
+    fn open_rejects_binary_and_invalid_utf8_files() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let binary = temp.path().join("binary.bin");
+        fs::write(&binary, b"abc\0def").expect("write binary");
+        let invalid = temp.path().join("invalid.txt");
+        fs::write(&invalid, [0xff, 0xfe, 0x00, 0x01]).expect("write invalid");
+
+        let theme = Theme::default();
+        assert!(matches!(
+            CodeViewer::open(&binary, 10, &theme),
+            Err(CodeError::NotText { .. })
+        ));
+        assert!(matches!(
+            CodeViewer::open(&invalid, 10, &theme),
+            Err(CodeError::NotText { .. })
+        ));
+    }
+
+    #[test]
+    fn open_rejects_files_over_the_byte_or_line_cap() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let large = temp.path().join("large.txt");
+        fs::write(&large, vec![b'a'; MAX_BYTES as usize + 1]).expect("write large");
+        let many = temp.path().join("many.txt");
+        fs::write(&many, "x\n".repeat(MAX_LINES + 1)).expect("write many");
+
+        let theme = Theme::default();
+        assert!(matches!(
+            CodeViewer::open(&large, 10, &theme),
+            Err(CodeError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            CodeViewer::open(&many, 10, &theme),
+            Err(CodeError::TooManyLines { .. })
+        ));
+    }
+
+    #[test]
+    fn open_reports_missing_files_as_read_errors() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let missing = temp.path().join("missing.rs");
+
+        let error = CodeViewer::open(&missing, 10, &Theme::default()).expect_err("missing file");
+
+        assert!(matches!(error, CodeError::Read { .. }));
+    }
+
+    #[test]
+    fn tabs_expand_to_four_column_stops() {
+        assert_eq!(expand_tabs("\tx"), "    x");
+        assert_eq!(expand_tabs("ab\tc"), "ab  c");
+        assert_eq!(expand_tabs("abcd\te"), "abcd    e");
+    }
+
+    #[test]
+    fn plain_text_uses_the_syntax_text_color_and_never_errors() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("notes.unknownext");
+        fs::write(&path, "hello\nworld\n").expect("write text");
+
+        let viewer = CodeViewer::open(&path, 10, &Theme::default()).expect("open plain text");
+        let lines = viewer.lines();
+        assert_eq!(lines.len(), 2);
+        let expected = Style::default().fg(SyntaxTheme::default().text);
+        assert_eq!(lines[0].spans[0].style, expected);
+        assert_eq!(lines[0].spans[0].content, "hello");
+        assert_eq!(lines[1].spans[0].content, "world");
+    }
+
+    #[test]
+    fn rust_source_is_highlighted_with_multiple_colors() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("main.rs");
+        fs::write(&path, "fn main() {\n    let value: u32 = 42;\n}\n").expect("write rust");
+
+        let viewer = CodeViewer::open(&path, 10, &Theme::default()).expect("open rust");
+        let lines = viewer.lines();
+        assert_eq!(lines.len(), 3);
+        let colors: std::collections::HashSet<_> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert!(
+            colors.len() > 1,
+            "expected syntax highlighting to use multiple colors, got {colors:?}"
+        );
+    }
+
+    #[test]
+    fn a_theme_syntax_palette_drives_code_colors() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("main.rs");
+        fs::write(&path, "fn main() {}\n").expect("write rust");
+        let theme = Theme {
+            syntax: Some(SyntaxTheme {
+                keyword: ratatui::style::Color::Rgb(0x12, 0x34, 0x56),
+                text: ratatui::style::Color::Rgb(0x65, 0x43, 0x21),
+                ..SyntaxTheme::default()
+            }),
+            ..Theme::default()
+        };
+
+        let viewer = CodeViewer::open(&path, 10, &theme).expect("open rust");
+        let foregrounds: Vec<_> = viewer
+            .lines()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert!(
+            foregrounds.contains(&ratatui::style::Color::Rgb(0x12, 0x34, 0x56))
+                || foregrounds.contains(&ratatui::style::Color::Rgb(0x65, 0x43, 0x21)),
+            "custom syntax colors were not applied: {foregrounds:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_movement_is_clamped_and_pages_by_the_viewport() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("lines.txt");
+        fs::write(
+            &path,
+            (1..=20).map(|n| format!("line {n}\n")).collect::<String>(),
+        )
+        .expect("write lines");
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+
+        assert_eq!(viewer.max_scroll(), 15);
+        assert_eq!(viewer.percent(), 0);
+        viewer.scroll_by(-1);
+        assert_eq!(viewer.scroll(), 0);
+        viewer.page_by(1);
+        assert_eq!(viewer.scroll(), 5);
+        viewer.bottom();
+        assert_eq!(viewer.scroll(), 15);
+        assert_eq!(viewer.percent(), 100);
+        viewer.top();
+        assert_eq!(viewer.scroll(), 0);
+        viewer.scroll_to(100);
+        assert_eq!(viewer.scroll(), 15);
+        viewer.resize(20, 10);
+        assert_eq!(viewer.max_scroll(), 10);
+        assert_eq!(viewer.scroll(), 10);
+    }
+
+    #[test]
+    fn reload_if_changed_picks_up_saves_and_keeps_the_scroll_position() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("lines.txt");
+        fs::write(
+            &path,
+            (1..=20).map(|n| format!("line {n}\n")).collect::<String>(),
+        )
+        .expect("write lines");
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+        viewer.scroll_to(6);
+
+        assert!(!viewer.reload_if_changed().expect("unchanged"));
+        fs::write(
+            &path,
+            (1..=20)
+                .map(|n| format!("changed {n}\n"))
+                .collect::<String>(),
+        )
+        .expect("overwrite");
+        assert!(viewer.reload_if_changed().expect("changed"));
+        assert_eq!(viewer.scroll(), 6);
+        assert!(
+            viewer.lines()[6]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("changed 7"))
+        );
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_last_good_content() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("main.txt");
+        fs::write(&path, "good text\n").expect("write text");
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+        fs::write(&path, [0xff, 0xfe]).expect("corrupt");
+
+        let result = viewer.reload_if_changed();
+
+        assert!(matches!(result, Err(CodeError::NotText { .. })));
+        assert_eq!(viewer.lines()[0].spans[0].content, "good text");
+    }
+}

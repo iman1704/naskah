@@ -17,6 +17,7 @@ use crate::ui::theme::Theme;
 
 const FOLDER_HINT: &str = "Enter to open";
 const NOTE_HINT: &str = "Enter to read";
+const CODE_HINT: &str = "Enter to view";
 
 pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, areas: FooterAreas) {
     draw_rule(frame, theme, areas.rule);
@@ -73,6 +74,8 @@ fn draw_cursor_context(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) 
     };
     let (mut spans, hint, hint_style) = if entry.is_dir {
         folder_context(theme, entry)
+    } else if entry.is_code() {
+        code_context(theme, entry)
     } else {
         note_context(app, theme, entry)
     };
@@ -106,6 +109,17 @@ fn folder_context(theme: &Theme, entry: &Entry) -> (Vec<Span<'static>>, &'static
         Span::styled(format!("{folders} · {notes}"), muted),
     ];
     (spans, FOLDER_HINT, muted)
+}
+
+fn code_context(theme: &Theme, entry: &Entry) -> (Vec<Span<'static>>, &'static str, Style) {
+    let accent = Style::default().fg(theme.accent);
+    let muted = theme.date();
+    let spans = vec![
+        Span::styled("</", accent),
+        Span::styled(" ", accent),
+        Span::styled(entry.name.clone(), accent),
+    ];
+    (spans, CODE_HINT, muted)
 }
 
 fn note_context(

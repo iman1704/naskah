@@ -1,6 +1,7 @@
 //! Rendering for the browser and reader.
 
 pub mod browser;
+pub mod code;
 pub mod date;
 pub mod footer;
 pub mod header;
@@ -47,6 +48,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &link_view,
             frame.area(),
         );
+        return;
+    }
+
+    if let Some(viewer) = app.code_view.as_ref() {
+        code::draw(frame, viewer, &app.theme, error.as_deref(), frame.area());
         return;
     }
 

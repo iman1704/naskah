@@ -206,3 +206,49 @@ fn reports_theme_errors_as_config_errors() {
         ConfigError::Theme(ThemeError::InvalidName { .. })
     ));
 }
+
+#[test]
+fn code_extensions_default_to_markdown_only_and_can_be_configured() {
+    use naskah::browser::CodeExtensions;
+    use std::ffi::OsStr;
+
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("first load");
+    assert_eq!(config.code_extensions, CodeExtensions::markdown_only());
+    assert!(config.code_extensions.is_markdown_only());
+    let contents = fs::read_to_string(&config_path).expect("read config");
+    assert!(contents.contains("code_extensions = []"));
+    assert!(contents.contains("code_extensions_exclude = []"));
+
+    write_config(
+        &config_path,
+        "code_extensions = [\"py\", \".RS\", \"toml\"]\n",
+    );
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+    assert!(!config.code_extensions.is_markdown_only());
+    assert!(config.code_extensions.allows(OsStr::new("main.py")));
+    assert!(config.code_extensions.allows(OsStr::new("MAIN.PY")));
+    assert!(config.code_extensions.allows(OsStr::new("lib.rs")));
+    assert!(config.code_extensions.allows(OsStr::new("config.toml")));
+    assert!(!config.code_extensions.allows(OsStr::new("notes.md")));
+    assert!(!config.code_extensions.allows(OsStr::new("image.png")));
+
+    write_config(&config_path, "code_extensions = [\"*\"]\n");
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+    assert!(config.code_extensions.allows(OsStr::new("image.png")));
+    assert!(!config.code_extensions.allows(OsStr::new("notes.md")));
+
+    // The denylist takes precedence over the allowlist, "*" included.
+    write_config(
+        &config_path,
+        "code_extensions = [\"*\", \"py\"]\ncode_extensions_exclude = [\".PY\", \"png\"]\n",
+    );
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("load config");
+    assert!(!config.code_extensions.allows(OsStr::new("main.py")));
+    assert!(!config.code_extensions.allows(OsStr::new("image.png")));
+    assert!(config.code_extensions.allows(OsStr::new("lib.rs")));
+    assert!(!config.code_extensions.allows(OsStr::new("notes.md")));
+}

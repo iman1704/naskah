@@ -14,7 +14,8 @@ mod update;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::browser::Entry;
+use crate::browser::{CodeExtensions, Entry};
+use crate::code::{self, CodeViewer};
 use crate::images::ImageStore;
 use crate::links::NoteIndex;
 use crate::note_meta::NoteMetaCache;
@@ -40,6 +41,7 @@ pub const CHROME_ROWS: u16 = 5;
 pub enum Section {
     Folders,
     Notes,
+    Code,
 }
 
 impl Section {
@@ -48,6 +50,7 @@ impl Section {
         match self {
             Self::Folders => "FOLDERS",
             Self::Notes => "NOTES",
+            Self::Code => "CODE",
         }
     }
 }
@@ -83,6 +86,10 @@ pub struct App {
     pub terminal_height: u16,
     /// The note open in the reader, or `None` while browsing.
     pub reader: Option<Reader>,
+    /// The code or text file open in the read-only code viewer.
+    pub code_view: Option<CodeViewer>,
+    /// Non-markdown extensions listed under `CODE`; empty is markdown-only.
+    pub code_extensions: CodeExtensions,
     /// The full-screen commit history view, when open.
     pub history: Option<HistoryView>,
     /// The full-screen vault search view, when open.
@@ -160,6 +167,8 @@ impl App {
             terminal_width: 80,
             terminal_height: 24,
             reader: None,
+            code_view: None,
+            code_extensions: CodeExtensions::markdown_only(),
             history: None,
             search: None,
             index,
@@ -217,6 +226,9 @@ impl App {
             self.status = None;
             self.error = Some(error.to_string());
         }
+        if let Some(viewer) = self.code_view.as_mut() {
+            viewer.resize(width, code::content_height(height));
+        }
     }
 
     /// Re-render the open reader so newly loaded images appear.
@@ -238,7 +250,7 @@ impl App {
 
     /// Number of markdown notes in the current listing.
     pub fn note_count(&self) -> usize {
-        self.entries.iter().filter(|entry| !entry.is_dir).count()
+        self.entries.iter().filter(|entry| entry.is_note()).count()
     }
 
     /// One-based cursor position and total entry count.
@@ -357,21 +369,32 @@ fn list_rows(entries: &[Entry]) -> Vec<ListRow> {
     let notes: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| !entry.is_dir)
+        .filter(|(_, entry)| entry.is_note())
+        .map(|(index, _)| index)
+        .collect();
+    let code: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.is_code())
         .map(|(index, _)| index)
         .collect();
 
-    let mut rows = Vec::with_capacity(entries.len() + 3);
-    if !folders.is_empty() {
-        rows.push(ListRow::Section(Section::Folders));
-        rows.extend(folders.into_iter().map(ListRow::Entry));
-        if !notes.is_empty() {
+    let mut rows = Vec::with_capacity(entries.len() + 5);
+    let mut first = true;
+    for (section, indices) in [
+        (Section::Folders, folders),
+        (Section::Notes, notes),
+        (Section::Code, code),
+    ] {
+        if indices.is_empty() {
+            continue;
+        }
+        if !first {
             rows.push(ListRow::Gap);
         }
-    }
-    if !notes.is_empty() {
-        rows.push(ListRow::Section(Section::Notes));
-        rows.extend(notes.into_iter().map(ListRow::Entry));
+        first = false;
+        rows.push(ListRow::Section(section));
+        rows.extend(indices.into_iter().map(ListRow::Entry));
     }
     rows
 }

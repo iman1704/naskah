@@ -78,36 +78,50 @@ impl App {
         self.apply_note_changed(path);
     }
 
-    /// Re-render the open note after it changed on disk, keeping the
-    /// approximate reading position.
+    /// Re-render the open note or reload the open code file after it changed
+    /// on disk, keeping the approximate reading position.
     ///
     /// The link index is refreshed by `VaultChanged` before `NoteChanged` (or
-    /// by [`Self::apply_editor_exit`]), so this only reloads the reader, and
-    /// skips the reload when the file stamp matches what was already loaded.
-    /// Reports for another path are stale (the reader moved on while the event
-    /// was in flight) and ignored. A successful reload leaves status and error
-    /// state alone so an editor message survives. When the note can no longer
-    /// be read or rendered, the reader closes and the failure appears in the
-    /// browser message row.
+    /// by [`Self::apply_editor_exit`]), so this only reloads the open reader
+    /// or code viewer, and skips the reload when the file stamp matches what
+    /// was already loaded. Reports for another path are stale (the view moved
+    /// on while the event was in flight) and ignored. A successful reload
+    /// leaves status and error state alone so an editor message survives. When
+    /// a note can no longer be read or rendered, the reader closes and the
+    /// failure appears in the browser message row. A code file that can no
+    /// longer be read keeps its last good content and shows the failure in
+    /// the viewer help row.
     pub fn apply_note_changed(&mut self, path: &Path) {
         if self
             .reader
             .as_ref()
-            .is_none_or(|reader| reader.path() != path)
+            .is_some_and(|reader| reader.path() == path)
         {
+            let error = match self.reader.as_mut() {
+                Some(reader) => reader
+                    .reload_if_changed()
+                    .err()
+                    .map(|error| error.to_string()),
+                None => None,
+            };
+            if let Some(error) = error {
+                self.close_reader();
+                self.status = None;
+                self.error = Some(error);
+            }
             return;
         }
-        let error = match self.reader.as_mut() {
-            Some(reader) => reader
-                .reload_if_changed()
-                .err()
-                .map(|error| error.to_string()),
-            None => None,
+
+        let Some(viewer) = self
+            .code_view
+            .as_mut()
+            .filter(|viewer| viewer.path() == path)
+        else {
+            return;
         };
-        if let Some(error) = error {
-            self.close_reader();
+        if let Err(error) = viewer.reload_if_changed() {
             self.status = None;
-            self.error = Some(error);
+            self.error = Some(error.to_string());
         }
     }
 

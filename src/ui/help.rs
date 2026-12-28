@@ -13,7 +13,7 @@ pub fn draw(frame: &mut Frame, theme: &Theme, area: Rect) {
     }
 
     let width = area.width.saturating_sub(4).min(54);
-    let height = area.height.saturating_sub(2).min(22);
+    let height = area.height.saturating_sub(2).min(27);
     if width < 8 || height < 4 {
         return;
     }
@@ -55,6 +55,13 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         line("esc", "clear selection", theme),
         line("?", "close help", theme),
         line("q", "quit", theme),
+        line("CODE", "", theme),
+        line("enter / l / →", "read code or note", theme),
+        line("j / k", "scroll code", theme),
+        line("PgDn / PgUp", "page code", theme),
+        line("g / G", "top / bottom", theme),
+        line("e", "edit in $EDITOR", theme),
+        line("q / esc", "back to browser", theme),
     ]
 }
 

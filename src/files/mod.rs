@@ -100,16 +100,21 @@ pub fn clean_name(name: &str) -> Result<String, Error> {
     Ok(name.trim().to_owned())
 }
 
-/// Append `.md` unless `name` already has that extension.
-fn with_note_ext(name: &str) -> String {
+/// Append `.ext` unless `name` already ends with `ext` (case-insensitive).
+fn with_ext(name: &str, ext: &str) -> String {
     if Path::new(name)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(NOTE_EXT))
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(ext))
     {
         name.to_owned()
     } else {
-        format!("{name}.md")
+        format!("{name}.{ext}")
     }
+}
+
+/// Append `.md` unless `name` already has that extension.
+fn with_note_ext(name: &str) -> String {
+    with_ext(name, NOTE_EXT)
 }
 
 /// Whether `path` exists, counting dangling symlinks as existing.
@@ -179,18 +184,19 @@ pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// Rename `source` within its directory, preserving `.md` for notes and
-/// adding a numeric suffix when the target name is taken. Renaming to the
-/// current name is a no-op returning `source` unchanged.
+/// Rename `source` within its directory, preserving `.md` for notes and the
+/// source extension for other files, and adding a numeric suffix when the
+/// target name is taken. Renaming to the current name is a no-op returning
+/// `source` unchanged.
 pub fn rename(source: &Path, name: &str) -> Result<PathBuf, Error> {
     let mut name = clean_name(name)?;
     let info = fs::symlink_metadata(source).map_err(io_err("rename"))?;
-    if !info.is_dir()
-        && source
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(NOTE_EXT))
-    {
-        name = with_note_ext(&name);
+    if !info.is_dir() {
+        match source.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case(NOTE_EXT) => name = with_note_ext(&name),
+            Some(ext) if !ext.is_empty() => name = with_ext(&name, ext),
+            _ => {}
+        }
     }
     let dest = source.with_file_name(&name);
     if dest == source {
