@@ -47,6 +47,10 @@ const DESCRIPTION_WEIGHT: usize = 30;
 const BODY_WEIGHT: usize = 10;
 /// Maximum number of body occurrences that add to the score.
 const BODY_CAP: usize = 10;
+/// Score penalty per ancestor folder level, so files closer to the vault root
+/// rank above otherwise-equivalent files in child folders. Matches one body
+/// occurrence. Applied to every match (notes and code files), floored at 1.
+const DEPTH_PENALTY: usize = 10;
 
 /// A read-once snapshot of every visible markdown note under a vault root,
 /// plus filename-only entries for the code files the caller allows.
@@ -474,14 +478,19 @@ fn score_note<'a>(
     } else {
         0
     };
-    let score = title_score
+    let field_score = title_score
         + usize::from(path_hit) * PATH_WEIGHT
         + heading_hits.min(HEADING_CAP) * HEADING_WEIGHT
         + usize::from(description_hit) * DESCRIPTION_WEIGHT
         + body_occurrences.min(BODY_CAP) * BODY_WEIGHT;
-    if score == 0 {
+    if field_score == 0 {
         return None;
     }
+    // Prefer files closer to the vault root: each ancestor folder subtracts
+    // one body occurrence's worth of score, and a matched entry never drops
+    // to zero.
+    let depth = note.path.bytes().filter(|&byte| byte == b'/').count();
+    let score = field_score.saturating_sub(depth * DEPTH_PENALTY).max(1);
 
     // Tie-break 1 uses uncapped evidence: title/path/description count as one
     // each, headings as the number of matching headings, and body as every
@@ -1181,6 +1190,64 @@ mod tests {
     }
 
     #[test]
+    fn shallower_paths_outscore_deeper_files_for_equal_matches() {
+        let snapshot = snap(vec![
+            note("note.md", "Note", &[], None, &[], time(1)),
+            note("child/note.md", "Note", &[], None, &[], time(1)),
+            note("a/b/note.md", "Note", &[], None, &[], time(1)),
+        ]);
+        let results = snapshot.search("note");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.path.as_str(), r.score))
+                .collect::<Vec<_>>(),
+            [
+                ("note.md", 230),
+                ("child/note.md", 220),
+                ("a/b/note.md", 210),
+            ]
+        );
+
+        // The depth penalty applies to all fields, not just path matches.
+        let snapshot = snap(vec![
+            note("root.md", "Root", &["zebra"], Some("zebra"), &[], time(1)),
+            note(
+                "child/root.md",
+                "Root",
+                &["zebra"],
+                Some("zebra"),
+                &[],
+                time(1),
+            ),
+        ]);
+        let results = snapshot.search("zebra");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].path, "root.md");
+        assert_eq!(results[0].score, 80);
+        assert_eq!(results[1].path, "child/root.md");
+        assert_eq!(results[1].score, 70);
+
+        // Code files get the same depth penalty even though their path is not
+        // searched.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).expect("create src");
+        fs::write(root.join("main.rs"), "fn root() {}\n").expect("write root code");
+        fs::write(root.join("src/main.rs"), "fn nested() {}\n").expect("write nested code");
+        let code = CodeExtensions::parse(["rs"]);
+        let snapshot = Snapshot::scan_with(root, &code);
+        let results = snapshot.search("main.rs");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.path.as_str(), r.score))
+                .collect::<Vec<_>>(),
+            [("main.rs", 150), ("src/main.rs", 140)]
+        );
+    }
+
+    #[test]
     fn every_tie_break_is_deterministic() {
         // 1. More uncapped occurrences beats a capped score tie: ten and
         // eleven body occurrences both score 100, but eleven has more evidence.
@@ -1206,7 +1273,7 @@ mod tests {
         // 2. Equal score and occurrences: shorter title + path wins.
         let snapshot = snap(vec![
             note("folder/long.md", "Longer name", &[], None, &["x"], time(1)),
-            note("a.md", "A", &[], None, &["x"], time(1)),
+            note("folder/a.md", "A", &[], None, &["x"], time(1)),
         ]);
         assert_eq!(titles(&snapshot.search("x")), ["A", "Longer name"]);
 
@@ -1497,7 +1564,11 @@ mod tests {
         assert!(results[0].is_code);
         assert_eq!(results[0].title, "main.rs");
         assert_eq!(results[0].best_hit, BestHit::Title);
-        assert_eq!(results[0].score, TITLE_WEIGHT + TITLE_EXACT_BONUS);
+        assert_eq!(
+            results[0].score,
+            TITLE_WEIGHT + TITLE_EXACT_BONUS - DEPTH_PENALTY,
+            "projects/main.rs is one folder deep"
+        );
         assert_eq!(results[0].snippet.text, "");
         assert_eq!(results[0].snippet.matched, None);
 

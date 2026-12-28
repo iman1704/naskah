@@ -37,6 +37,11 @@
 > matching heading (50 < 100), while extra matching headings remain in the
 > occurrence tie-break. Title matches also gain quality bonuses: exact title
 > +50, title prefix +25, plain substring +0.
+>
+> Updated (2026-12-29): search ranking prefers files closer to the vault
+> root: every match (notes and code files) loses 10 points per ancestor
+> folder in its vault-relative path, floored at 1, so otherwise-equivalent
+> files in parent directories outrank files in child directories.
 
 ## Summary
 
@@ -282,11 +287,14 @@ commands of its own.
 
 ### Ranking metrics
 
-Score is the sum over fields. Weights express field priority: a title hit
-carries as much weight as the largest body contribution the cap allows,
-anything beyond a bare title hit wins outright, and heading contributions
-are capped below a bare title hit so headings never outrank titles. Title
-matches also earn a quality bonus for exact or prefix matches.
+Score is the sum over fields, minus a depth penalty. Weights express field
+priority: a title hit carries as much weight as the largest body contribution
+the cap allows, anything beyond a bare title hit wins outright, and heading
+contributions are capped below a bare title hit so headings never outrank
+titles. Title matches also earn a quality bonus for exact or prefix matches.
+After the field sum, every match (notes and code files) loses 10 points per
+ancestor folder in its vault-relative path, floored at 1, so files in parent
+directories outrank otherwise-equivalent files in child directories.
 
 | Field | Weight | How counted |
 |---|---|---|
@@ -295,6 +303,7 @@ matches also earn a quality bonus for exact or prefix matches.
 | Headings (notes only) | 50 | Per heading containing the query, capped at 1 heading for the score (extra matching headings still count in tie-break 1) |
 | Front-matter `description` (notes only) | 30 | Boolean |
 | Body (notes only) | 10 | Per occurrence across all body lines, capped at 10 occurrences |
+| Depth penalty (all results) | −10 per ancestor folder | Floored at 1; root files pay 0, files one folder deep pay 10, etc. |
 
 Tie-breaks, applied in order when scores are equal:
 
@@ -318,6 +327,10 @@ Worked consequences of the caps (the intended behaviour, not coincidences):
 - One heading hit (50) beats up to four body occurrences, ties five, and
   loses to six or more (subject to the same tie-breaks).
 - A description hit (30) sits between three and four body occurrences.
+- Identical matches in different folders rank shallower first: a root note
+  outranks the same note one folder deep by 10 points (one body occurrence),
+  and every additional ancestor folder costs another 10 (floored at 1). This
+  applies to all match fields and to code files too.
 
 The caps bound the score, not the evidence: tie-break 1 uses the uncapped
 occurrence counts. State this in code tests.
