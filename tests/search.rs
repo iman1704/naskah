@@ -779,7 +779,7 @@ fn search_renders_header_hint_results_highlight_and_footer() {
 }
 
 #[test]
-fn narrow_widths_drop_snippet_then_path_then_truncate_title() {
+fn narrow_widths_drop_path_then_snippet_then_truncate_title() {
     let dir = vault(&[(
         "archive/witchcraft.md",
         "# Witchcraft notes\n\nthe old witchcraft trial happened here\n",
@@ -792,25 +792,58 @@ fn narrow_widths_drop_snippet_then_path_then_truncate_title() {
     let wide_row = &wide[2];
     assert!(wide_row.contains("Witchcraft notes"));
     assert!(wide_row.contains("archive/witchcraft.md"));
-    assert!(wide_row.contains("witchcraft trial"));
+    assert!(wide_row.contains("trial"));
 
+    // The path is metadata and drops before the target snippet.
     let medium = render_lines(&mut app, 50, 24);
     let medium_row = &medium[2];
     assert!(medium_row.contains("Witchcraft notes"));
-    assert!(medium_row.contains("archive/"));
-    assert!(!medium_row.contains("the old witchcraft"));
+    assert!(!medium_row.contains("archive/"));
+    assert!(medium_row.contains("trial"));
 
     let narrow = render_lines(&mut app, 28, 24);
     let narrow_row = &narrow[2];
     assert!(narrow_row.contains("Witchcraft notes"));
     assert!(!narrow_row.contains("archive/"));
-    assert!(!narrow_row.contains("the old witchcraft"));
+    assert!(!narrow_row.contains("trial"));
 
     let tiny = render_lines(&mut app, 14, 24);
     let tiny_row = &tiny[2];
     assert!(tiny_row.contains('…'));
     assert!(!tiny_row.contains("Witchcraft notes"));
     assert!(!tiny_row.contains("archive/"));
+}
+
+#[test]
+fn title_and_path_matches_are_highlighted() {
+    let dir = vault(&[
+        ("ritual.md", "# Ritual\n\nfirst body\n"),
+        ("archive/ritual.md", "# Ritual notes\n\nplain body\n"),
+    ]);
+    let mut app = app_for(dir.path());
+    open_search(&mut app);
+    type_text(&mut app, "ritual");
+    let buffer = render_buffer(&mut app, 80, 24);
+    let lines: Vec<String> = buffer
+        .content()
+        .chunks(80)
+        .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+        .collect();
+    // The shorter root note ranks first; the archive note sits on the next row.
+    let row = &buffer.content()[3 * 80..4 * 80];
+    let theme = Theme::default();
+    assert!(lines[3].contains("Ritual notes"), "row: {:?}", lines[3]);
+
+    let title_col = lines[3][..lines[3].find("Ritual").expect("title")]
+        .chars()
+        .count();
+    assert_eq!(row[title_col].fg, theme.accent);
+    assert_eq!(row[title_col + "Ritual".len()].fg, theme.breadcrumb);
+
+    let path_start = lines[3].find("archive/ritual.md").expect("path");
+    let path_col = lines[3][..path_start + "archive/".len()].chars().count();
+    assert_eq!(row[path_col].fg, theme.accent);
+    assert_eq!(row[path_col - 1].fg, theme.date);
 }
 
 #[test]
@@ -1059,6 +1092,10 @@ fn code_rows_use_the_code_glyph_with_no_snippet_and_stay_aligned_when_narrow() {
     assert!(lines[3].contains("program."));
     assert!(!lines[2].contains("rust_body"));
     assert!(!lines[3].contains("python_body"));
+    // The filename match in the code title is highlighted.
+    let buffer = render_buffer(&mut app, 80, 24);
+    let row = &buffer.content()[2 * 80..3 * 80];
+    assert_eq!(row[4].fg, Theme::default().accent);
 
     // Code rows survive tiny and narrow widths without panicking.
     for width in [1, 2, 3, 4, 5, 8, 14, 28, 50, 80] {

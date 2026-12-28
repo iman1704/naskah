@@ -32,6 +32,15 @@
 > `searching vault…` appears for less than 0.1s even when opening `/` and
 > typing immediately once the startup build has landed.
 >
+> Updated (2026-12-29): search result rows are refined single-line cards
+> focused on readability of the target information: title (match
+> highlighted), a capped title width so the matched snippet keeps the
+> flexible share, and the vault-relative path muted and right-aligned (clipped
+> from the left to keep the filename, redundant when it equals a code
+> filename). Title, path, and snippet matches are all accent-highlighted.
+> Paths drop first on narrow terminals (below 64 columns), then snippets
+> (below 40 columns), then the title truncates.
+>
 > Updated (2026-12-29): search ranking is rebalanced so headings never
 > outrank a bare title: heading score contributions are capped at one
 > matching heading (50 < 100), while extra matching headings remain in the
@@ -173,7 +182,7 @@ selections, clipboard, and visual state unchanged.
 ```
 Naskah  Search  ~/notes                       3 of 12 results
 / witchcraft▌
-▌≡  Witchcraft notes   archive/witchcraft.md   …the old witchcraft trial…
+▌≡  Witchcraft notes  …the old witchcraft trial…  archive/witchcraft.md
 ─────────────────────────────────────────────────────────────────────
 ↑/↓ move · PgDn/PgUp page · Enter open · Esc back
 ```
@@ -187,21 +196,28 @@ Naskah  Search  ~/notes                       3 of 12 results
   `type to search titles, paths, filenames and text`.
 - **Result rows:** one row per matching note or code file — cursor rail
   (`▌`) and tinted band on the cursor row (browser/history style). Note
-  rows show the `≡` note glyph, the note **title**, the vault-relative path
-  in muted text, and a one-line snippet (below). Code rows show the
+  rows show the `≡` note glyph, the note **title** with its matched
+  substring highlighted, a one-line snippet (below) with its match
+  highlighted, and the vault-relative path muted and right-aligned (clipped
+  from the left with `…` to keep the filename, and with any visible match
+  highlighted). The title takes at most two-fifths of the content width
+  when a snippet is shown so the snippet keeps the flexible share; when no
+  snippet is shown the title can use the full width. Code rows show the
   two-cell `</` glyph (`▌</ ` on the cursor row, `</  ` otherwise, keeping
-  titles aligned), the filename with extension, the muted vault-relative
-  path, and no body snippet. There is no result cap; the list scrolls like
+  titles aligned), the filename with extension with its matched substring
+  highlighted, no body snippet, and the vault-relative path only when it
+  differs from the filename. There is no result cap; the list scrolls like
   history.
 - **Snippet:** the best hit's text (see Ranking), on one line: whitespace
   collapsed to single spaces, control characters removed so note text
   cannot emit terminal control sequences (history precedent), and clipped
-  with `…` to the remaining row width. When the snippet is clipped around
-  a match, keep the match visible with a leading `…` when the start is cut.
-  The matched substring inside the snippet is drawn in the accent style;
-  the snippet text itself shows the match, so colour is never the only cue.
-  A title/path-only hit shows the note's first body line as context, or no
-  snippet when the note has no body lines.
+  with `…` to its share of the row width. When the snippet is clipped
+  around a match, keep the match visible with a leading `…` when the start
+  is cut. The matched substring in the title, path, and snippet is drawn in
+  the accent style; the snippet text itself shows the match, so colour is
+  never the only cue. A title/path-only hit shows the note's first body
+  line as unhighlighted context, or no snippet when the note has no body
+  lines.
 - **States:**
   - *Hint:* empty or whitespace-only query — no rows, the query-row hint.
   - *Ready:* the ranked rows for the current query.
@@ -214,11 +230,11 @@ Naskah  Search  ~/notes                       3 of 12 results
   - *Empty vault:* the no-results line for any query once loading finishes;
     the hint line before typing. (No separate state is needed.)
 - **Narrow terminals:** drop columns before truncating, in this order:
-  snippet, then path, then the title (truncated with `…`). The query row
-  truncates the query from the left so the cursor stays visible. The layout
-  must not panic at zero or very small sizes. Exact width gates are set
-  during implementation, following history's named-gate style; the drop
-  order is the requirement.
+  path (below 64 columns), then snippet (below 40 columns), then the title
+  (truncated with `…`). The query row truncates the query from the left so
+  the cursor stays visible. The layout must not panic at zero or very small
+  sizes. Exact width gates are set during implementation, following
+  history's named-gate style; the drop order is the requirement.
 
 ## Interactions
 
@@ -414,8 +430,8 @@ the note opens at the top.
   selection, clipboard, visual state — exactly as it was; the retained
   snapshot stays in memory for the next open.
 - Empty query shows the hint and no rows; a query with no matches shows
-  the no-results line once loading completes; narrow terminals drop
-  snippet, then path, then truncate the title, without panicking.
+  the no-results line once loading completes; narrow terminals drop path,
+  then snippet, then truncate the title, without panicking.
 - Search performs no filesystem writes, creates no persistent index, and
   makes no config changes.
 

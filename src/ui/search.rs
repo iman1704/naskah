@@ -1,5 +1,7 @@
 //! Full-screen vault search screen.
 
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
@@ -8,7 +10,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, SearchView};
-use crate::search::{SearchResult, Snippet};
+use crate::search::SearchResult;
 use crate::ui::layout;
 use crate::ui::text;
 use crate::ui::theme::Theme;
@@ -18,13 +20,12 @@ const TITLE: &str = "Search";
 const MIN_SUMMARY_WIDTH: u16 = 40;
 const PREFIX_WIDTH: usize = 4;
 const COLUMN_GAP: usize = 2;
-const MIN_SNIPPET_WIDTH: usize = 8;
 const HINT: &str = "type to search titles, paths, filenames and text";
 
-/// Minimum width showing result snippets (dropped first on narrow terminals).
-pub const SNIPPET_MIN_WIDTH: u16 = 56;
-/// Minimum width showing vault-relative result paths (dropped after snippets).
-pub const PATH_MIN_WIDTH: u16 = 32;
+/// Minimum width showing result snippets (target information, kept over paths).
+pub const SNIPPET_MIN_WIDTH: u16 = 40;
+/// Minimum width showing vault-relative result paths (dropped first on narrow terminals).
+pub const PATH_MIN_WIDTH: u16 = 64;
 
 /// Draw the full-screen search view over the terminal area.
 pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
@@ -334,102 +335,176 @@ fn push_columns(
     snippet_style: Style,
     match_style: Style,
 ) {
-    let show_path = width >= PATH_MIN_WIDTH;
+    // Paths are secondary metadata and drop first; a root code file whose path
+    // just repeats its filename hides the redundant path column.
+    let show_path = width >= PATH_MIN_WIDTH && result.path != result.title;
     // Code files have no body snippet: they are matched by filename only.
-    let show_snippet = width >= SNIPPET_MIN_WIDTH && !result.is_code;
+    let show_snippet =
+        width >= SNIPPET_MIN_WIDTH && !result.is_code && !result.snippet.text.is_empty();
 
     let path_full_width = UnicodeWidthStr::width(result.path.as_str());
     let path_budget = if show_path {
-        let cap = if show_snippet {
-            remaining / 3
-        } else {
-            remaining / 2
-        };
-        path_full_width.min(cap.max(1))
+        path_full_width.min((remaining / 3).max(1))
     } else {
         0
     };
-    let reserved = if path_budget > 0 {
+    let content = remaining.saturating_sub(if path_budget > 0 {
         COLUMN_GAP + path_budget
     } else {
         0
-    } + if show_snippet {
-        COLUMN_GAP + MIN_SNIPPET_WIDTH
-    } else {
-        0
-    };
-    let title_budget = remaining.saturating_sub(reserved).max(1).min(remaining);
-    let title = text::truncate_right(&result.title, title_budget);
-    let title_width = UnicodeWidthStr::width(title.as_str());
-    spans.push(Span::styled(title, title_style));
-    let mut left = remaining.saturating_sub(title_width);
+    });
 
-    if show_path && path_budget > 0 && left > COLUMN_GAP {
-        spans.push(Span::styled(" ".repeat(COLUMN_GAP), base));
-        left -= COLUMN_GAP;
-        let path_text = text::truncate_right(&result.path, path_budget.min(left));
-        let path_width = UnicodeWidthStr::width(path_text.as_str());
-        spans.push(Span::styled(path_text, path_style));
-        left = left.saturating_sub(path_width);
+    // When a snippet is shown, give it the flexible share and cap the title so
+    // a long title cannot crowd out the matched context.
+    let title_budget = if show_snippet && content > COLUMN_GAP {
+        let cap = (content.saturating_sub(COLUMN_GAP) * 2 / 5).max(1);
+        UnicodeWidthStr::width(result.title.as_str())
+            .min(cap)
+            .max(1)
+    } else {
+        content.max(1)
+    };
+    let title_used = push_text_spans(
+        spans,
+        &result.title,
+        result.title_match.as_ref(),
+        title_budget,
+        title_style,
+        match_style,
+    );
+    let mut used = title_used;
+
+    if show_snippet {
+        let snippet_budget = content.saturating_sub(title_used + COLUMN_GAP);
+        if snippet_budget > 0 {
+            spans.push(Span::styled(" ".repeat(COLUMN_GAP), base));
+            let snippet_used = push_text_spans(
+                spans,
+                &result.snippet.text,
+                result.snippet.matched.as_ref(),
+                snippet_budget,
+                snippet_style,
+                match_style,
+            );
+            used += COLUMN_GAP + snippet_used;
+        }
     }
 
-    if show_snippet && left > COLUMN_GAP {
-        spans.push(Span::styled(" ".repeat(COLUMN_GAP), base));
-        left -= COLUMN_GAP;
-        if left > 0 {
-            push_snippet_spans(spans, &result.snippet, snippet_style, match_style, left);
-        }
+    if path_budget > 0 && remaining > used + path_budget {
+        spans.push(Span::styled(
+            " ".repeat(remaining - used - path_budget),
+            base,
+        ));
+        push_path_spans(
+            spans,
+            &result.path,
+            result.path_match.as_ref(),
+            path_budget,
+            path_style,
+            match_style,
+        );
     }
 }
 
-fn push_snippet_spans(
-    spans: &mut Vec<Span<'static>>,
-    snippet: &Snippet,
-    style: Style,
-    match_style: Style,
-    max_width: usize,
-) {
-    if snippet.text.is_empty() || max_width == 0 {
-        return;
-    }
-    let Some(range) = snippet
-        .matched
-        .as_ref()
+fn valid_range(text: &str, range: Option<&Range<usize>>) -> Option<Range<usize>> {
+    range
         .filter(|range| {
             range.start < range.end
-                && range.end <= snippet.text.len()
-                && snippet.text.is_char_boundary(range.start)
-                && snippet.text.is_char_boundary(range.end)
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
         })
         .cloned()
-    else {
-        spans.push(Span::styled(
-            text::truncate_right(&snippet.text, max_width),
-            style,
-        ));
-        return;
+}
+
+/// Push `text` within `max_width`, highlighting `matched` and windowing around
+/// it so the match stays visible. Returns the rendered cell width.
+fn push_text_spans(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    matched: Option<&Range<usize>>,
+    max_width: usize,
+    style: Style,
+    match_style: Style,
+) -> usize {
+    if text.is_empty() || max_width == 0 {
+        return 0;
+    }
+    let Some(range) = valid_range(text, matched) else {
+        let truncated = text::truncate_right(text, max_width);
+        let width = UnicodeWidthStr::width(truncated.as_str());
+        if !truncated.is_empty() {
+            spans.push(Span::styled(truncated, style));
+        }
+        return width;
     };
 
-    let (windowed, range) = text::window_around_match(&snippet.text, range, max_width);
-    if range.start < range.end
-        && range.end <= windowed.len()
-        && windowed.is_char_boundary(range.start)
-        && windowed.is_char_boundary(range.end)
-    {
-        let before = &windowed[..range.start];
-        if !before.is_empty() {
-            spans.push(Span::styled(before.to_owned(), style));
+    let (windowed, range) = text::window_around_match(text, range, max_width);
+    let width = UnicodeWidthStr::width(windowed.as_str());
+    if width == 0 {
+        return 0;
+    }
+    let local = valid_range(&windowed, Some(&range));
+    push_split_spans(spans, &windowed, local, style, match_style);
+    width
+}
+
+/// Push a path clipped from the left to keep its filename, highlighting any
+/// part of the match that remains visible. Returns the rendered cell width.
+fn push_path_spans(
+    spans: &mut Vec<Span<'static>>,
+    path: &str,
+    matched: Option<&Range<usize>>,
+    max_width: usize,
+    style: Style,
+    match_style: Style,
+) -> usize {
+    if path.is_empty() || max_width == 0 {
+        return 0;
+    }
+    if UnicodeWidthStr::width(path) <= max_width {
+        return push_text_spans(spans, path, matched, max_width, style, match_style);
+    }
+    let truncated = text::truncate_left(path, max_width);
+    let width = UnicodeWidthStr::width(truncated.as_str());
+    let Some(tail) = truncated.strip_prefix('…') else {
+        return push_text_spans(spans, path, matched, max_width, style, match_style);
+    };
+    spans.push(Span::styled("…".to_owned(), style));
+    let offset = path.len() - tail.len();
+    let local = valid_range(path, matched).and_then(|range| {
+        let start = range.start.max(offset);
+        let end = range.end.min(path.len());
+        (end > start).then(|| (start - offset)..(end - offset))
+    });
+    push_split_spans(spans, tail, local, style, match_style);
+    width
+}
+
+fn push_split_spans(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    range: Option<Range<usize>>,
+    style: Style,
+    match_style: Style,
+) {
+    let Some(range) = valid_range(text, range.as_ref()) else {
+        if !text.is_empty() {
+            spans.push(Span::styled(text.to_owned(), style));
         }
-        let matched = &windowed[range.clone()];
-        if !matched.is_empty() {
-            spans.push(Span::styled(matched.to_owned(), match_style));
-        }
-        let after = &windowed[range.end..];
-        if !after.is_empty() {
-            spans.push(Span::styled(after.to_owned(), style));
-        }
-    } else if !windowed.is_empty() {
-        spans.push(Span::styled(windowed, style));
+        return;
+    };
+    let before = &text[..range.start];
+    if !before.is_empty() {
+        spans.push(Span::styled(before.to_owned(), style));
+    }
+    let matched = &text[range.clone()];
+    if !matched.is_empty() {
+        spans.push(Span::styled(matched.to_owned(), match_style));
+    }
+    let after = &text[range.end..];
+    if !after.is_empty() {
+        spans.push(Span::styled(after.to_owned(), style));
     }
 }
 
