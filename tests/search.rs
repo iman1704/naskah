@@ -155,6 +155,58 @@ fn typing_j_k_q_and_other_letters_edits_the_query() {
 }
 
 #[test]
+fn macos_and_readline_hotkeys_edit_the_query() {
+    let dir = vault(&[("alpha.md", "# Alpha beta gamma\n\nbody\n")]);
+    let mut app = app_for(dir.path());
+    open_search(&mut app);
+    type_text(&mut app, "alpha beta gamma");
+
+    // Cmd+Left/Right move to line edges; Option+Left/Right move by word.
+    press_with(&mut app, KeyCode::Left, KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 0);
+    press_with(&mut app, KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 5);
+    press_with(&mut app, KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 10);
+    press_with(&mut app, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 6);
+    press_with(&mut app, KeyCode::Right, KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 16);
+    press_with(&mut app, KeyCode::Down, KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 16);
+    press_with(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 0);
+    press_with(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 16);
+
+    // Option+Backspace and Ctrl+W delete words backward.
+    press_with(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query, "alpha beta ");
+    press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(app.search.as_ref().unwrap().query, "alpha ");
+    press_with(&mut app, KeyCode::Backspace, KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query, "");
+
+    // Option+Delete / Option+d delete a word forward; Ctrl+K/Cmd+Delete
+    // delete to the end of the line.
+    type_text(&mut app, "one two three");
+    press_with(&mut app, KeyCode::Left, KeyModifiers::SUPER);
+    press_with(&mut app, KeyCode::Delete, KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query, " two three");
+    press_with(&mut app, KeyCode::Left, KeyModifiers::SUPER);
+    press_with(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+    assert_eq!(app.search.as_ref().unwrap().query_cursor, 4);
+    press_with(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(app.search.as_ref().unwrap().query, " two");
+    press_with(&mut app, KeyCode::Delete, KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query, " two");
+
+    // Cmd+letter does not type into the query.
+    press_with(&mut app, KeyCode::Char('z'), KeyModifiers::SUPER);
+    assert_eq!(app.search.as_ref().unwrap().query, " two");
+}
+
+#[test]
 fn query_changes_rescore_reset_cursor_and_escape_closes() {
     let dir = vault(&[
         ("one.md", "# One note\n\nnote note\n"),

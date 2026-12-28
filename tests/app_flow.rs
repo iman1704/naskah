@@ -567,6 +567,33 @@ fn typing_q_into_a_prompt_does_not_quit() {
 }
 
 #[test]
+fn prompt_supports_word_and_line_cursor_hotkeys() {
+    let (_temp, mut app) = temp_app(&["a.md"]);
+
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "hello world");
+    press_key(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+    assert_eq!(
+        app.prompt.as_ref().map(|prompt| prompt.value.as_str()),
+        Some("hello ")
+    );
+    press_key(&mut app, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(app.prompt.as_ref().unwrap().cursor, 0);
+    type_text(&mut app, "say ");
+    assert_eq!(
+        app.prompt.as_ref().map(|prompt| prompt.value.as_str()),
+        Some("say hello ")
+    );
+    press_key(&mut app, KeyCode::Right, KeyModifiers::SUPER);
+    assert_eq!(app.prompt.as_ref().unwrap().cursor, 10);
+    press_key(&mut app, KeyCode::Backspace, KeyModifiers::SUPER);
+    assert_eq!(
+        app.prompt.as_ref().map(|prompt| prompt.value.as_str()),
+        Some("")
+    );
+}
+
+#[test]
 fn rename_uses_the_prefill_and_follows_clipboard_paths() {
     let (temp, mut app) = temp_app(&["a.md", "b.md"]);
 

@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::prompt::{is_typing, next_boundary, prev_boundary};
+use super::prompt::{EditAction, edit_action, next_boundary, prev_boundary, word_left, word_right};
 use super::{App, Effect};
 use crate::search::{BestHit, SearchResult, Snapshot};
 
@@ -99,6 +99,46 @@ impl SearchView {
         self.refresh_results();
     }
 
+    /// Delete the word before the query cursor and re-score.
+    pub fn delete_word_backward(&mut self) {
+        let previous = word_left(&self.query, self.query_cursor);
+        if previous == self.query_cursor {
+            return;
+        }
+        self.query.drain(previous..self.query_cursor);
+        self.query_cursor = previous;
+        self.refresh_results();
+    }
+
+    /// Delete the word after the query cursor and re-score.
+    pub fn delete_word_forward(&mut self) {
+        let next = word_right(&self.query, self.query_cursor);
+        if next == self.query_cursor {
+            return;
+        }
+        self.query.drain(self.query_cursor..next);
+        self.refresh_results();
+    }
+
+    /// Delete from the query cursor to the start of the query and re-score.
+    pub fn delete_to_start(&mut self) {
+        if self.query_cursor == 0 {
+            return;
+        }
+        self.query.drain(..self.query_cursor);
+        self.query_cursor = 0;
+        self.refresh_results();
+    }
+
+    /// Delete from the query cursor to the end of the query and re-score.
+    pub fn delete_to_end(&mut self) {
+        if self.query_cursor == self.query.len() {
+            return;
+        }
+        self.query.truncate(self.query_cursor);
+        self.refresh_results();
+    }
+
     /// Move the query cursor one character left.
     pub fn move_query_left(&mut self) {
         if self.query_cursor > 0 {
@@ -110,6 +150,36 @@ impl SearchView {
     pub fn move_query_right(&mut self) {
         if self.query_cursor < self.query.len() {
             self.query_cursor = next_boundary(&self.query, self.query_cursor);
+        }
+    }
+
+    /// Move the query cursor to the start of the previous word.
+    pub fn move_query_word_left(&mut self) {
+        self.query_cursor = word_left(&self.query, self.query_cursor);
+    }
+
+    /// Move the query cursor to the end of the next word.
+    pub fn move_query_word_right(&mut self) {
+        self.query_cursor = word_right(&self.query, self.query_cursor);
+    }
+
+    /// Apply one shared text-editing action to the query, re-scoring when the
+    /// text changed.
+    fn apply_edit_action(&mut self, action: EditAction) {
+        match action {
+            EditAction::Insert(character) => self.insert_char(character),
+            EditAction::Backspace => self.backspace(),
+            EditAction::Delete => self.delete(),
+            EditAction::DeleteWordBackward => self.delete_word_backward(),
+            EditAction::DeleteWordForward => self.delete_word_forward(),
+            EditAction::DeleteToStart => self.delete_to_start(),
+            EditAction::DeleteToEnd => self.delete_to_end(),
+            EditAction::MoveLeft => self.move_query_left(),
+            EditAction::MoveRight => self.move_query_right(),
+            EditAction::MoveWordLeft => self.move_query_word_left(),
+            EditAction::MoveWordRight => self.move_query_word_right(),
+            EditAction::MoveStart => self.query_home(),
+            EditAction::MoveEnd => self.query_end(),
         }
     }
 
@@ -206,42 +276,19 @@ impl App {
             return Vec::new();
         }
 
+        if let Some(action) = edit_action(&key) {
+            if let Some(search) = self.search.as_mut() {
+                search.apply_edit_action(action);
+            }
+            return Vec::new();
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.search = None;
             }
             KeyCode::Enter => {
                 self.open_search_result();
-            }
-            KeyCode::Backspace => {
-                if let Some(search) = self.search.as_mut() {
-                    search.backspace();
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(search) = self.search.as_mut() {
-                    search.delete();
-                }
-            }
-            KeyCode::Left => {
-                if let Some(search) = self.search.as_mut() {
-                    search.move_query_left();
-                }
-            }
-            KeyCode::Right => {
-                if let Some(search) = self.search.as_mut() {
-                    search.move_query_right();
-                }
-            }
-            KeyCode::Home => {
-                if let Some(search) = self.search.as_mut() {
-                    search.query_home();
-                }
-            }
-            KeyCode::End => {
-                if let Some(search) = self.search.as_mut() {
-                    search.query_end();
-                }
             }
             KeyCode::Down => {
                 if let Some(search) = self.search.as_mut() {
@@ -261,11 +308,6 @@ impl App {
             KeyCode::PageUp => {
                 if let Some(search) = self.search.as_mut() {
                     search.page_up();
-                }
-            }
-            KeyCode::Char(character) if is_typing(&key) => {
-                if let Some(search) = self.search.as_mut() {
-                    search.insert_char(character);
                 }
             }
             _ => {}
@@ -324,6 +366,31 @@ mod tests {
         assert_eq!(view.query_cursor, 0);
         view.query_end();
         assert_eq!(view.query_cursor, 1);
+    }
+
+    #[test]
+    fn word_and_line_editing_handles_unicode_whitespace() {
+        let mut view =
+            SearchView::new(Snapshot::scan(std::path::Path::new("/nonexistent")), 80, 24);
+        for character in "café naïve  two".chars() {
+            view.insert_char(character);
+        }
+        view.delete_word_backward();
+        assert_eq!(view.query, "café naïve  ");
+        assert_eq!(view.query_cursor, "café naïve  ".len());
+        view.move_query_word_left();
+        assert_eq!(view.query_cursor, "café ".len());
+        view.delete_word_backward();
+        assert_eq!(view.query, "naïve  ");
+        assert_eq!(view.query_cursor, 0);
+        view.delete_word_forward();
+        assert_eq!(view.query, "  ");
+        view.insert_char('x');
+        view.delete_to_start();
+        assert_eq!(view.query, "  ");
+        view.insert_char('y');
+        view.delete_to_end();
+        assert_eq!(view.query, "y");
     }
 
     #[test]

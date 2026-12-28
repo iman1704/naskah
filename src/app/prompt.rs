@@ -98,6 +98,34 @@ impl Prompt {
     fn move_right(&mut self) {
         self.cursor = next_boundary(&self.value, self.cursor);
     }
+
+    fn move_word_left(&mut self) {
+        self.cursor = word_left(&self.value, self.cursor);
+    }
+
+    fn move_word_right(&mut self) {
+        self.cursor = word_right(&self.value, self.cursor);
+    }
+
+    fn delete_word_backward(&mut self) {
+        let previous = word_left(&self.value, self.cursor);
+        self.value.drain(previous..self.cursor);
+        self.cursor = previous;
+    }
+
+    fn delete_word_forward(&mut self) {
+        let next = word_right(&self.value, self.cursor);
+        self.value.drain(self.cursor..next);
+    }
+
+    fn delete_to_start(&mut self) {
+        self.value.drain(..self.cursor);
+        self.cursor = 0;
+    }
+
+    fn delete_to_end(&mut self) {
+        self.value.truncate(self.cursor);
+    }
 }
 
 impl Confirm {
@@ -124,6 +152,138 @@ pub(super) fn next_boundary(value: &str, index: usize) -> usize {
     ((index + 1)..=value.len())
         .find(|&i| value.is_char_boundary(i))
         .unwrap_or(value.len())
+}
+
+/// The start of the word at or before `index` (skipping whitespace first).
+pub(super) fn word_left(value: &str, index: usize) -> usize {
+    let mut start = index;
+    let mut chars = value[..index].char_indices().rev().peekable();
+    while let Some(&(position, character)) = chars.peek() {
+        if !character.is_whitespace() {
+            break;
+        }
+        start = position;
+        chars.next();
+    }
+    while let Some(&(position, character)) = chars.peek() {
+        if character.is_whitespace() {
+            break;
+        }
+        start = position;
+        chars.next();
+    }
+    start
+}
+
+/// The end of the word at or after `index` (skipping whitespace first).
+pub(super) fn word_right(value: &str, index: usize) -> usize {
+    let mut end = index;
+    let mut chars = value[index..].char_indices().peekable();
+    while let Some(&(position, character)) = chars.peek() {
+        if !character.is_whitespace() {
+            break;
+        }
+        end = index + position + character.len_utf8();
+        chars.next();
+    }
+    while let Some(&(position, character)) = chars.peek() {
+        if character.is_whitespace() {
+            break;
+        }
+        end = index + position + character.len_utf8();
+        chars.next();
+    }
+    end
+}
+
+/// A single-line text editing action requested by a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditAction {
+    Insert(char),
+    Backspace,
+    Delete,
+    DeleteWordBackward,
+    DeleteWordForward,
+    DeleteToStart,
+    DeleteToEnd,
+    MoveLeft,
+    MoveRight,
+    MoveWordLeft,
+    MoveWordRight,
+    MoveStart,
+    MoveEnd,
+}
+
+impl EditAction {
+    /// Whether applying the action changes the text (rather than only the cursor).
+    pub(super) fn mutates(self) -> bool {
+        !matches!(
+            self,
+            Self::MoveLeft
+                | Self::MoveRight
+                | Self::MoveWordLeft
+                | Self::MoveWordRight
+                | Self::MoveStart
+                | Self::MoveEnd
+        )
+    }
+}
+
+/// Map a key event to a shared text-editing action, including macOS-style
+/// Option/Cmd and readline-style Control shortcuts. Returns `None` for keys
+/// the caller handles itself (Esc, Enter, result navigation).
+pub(super) fn edit_action(key: &KeyEvent) -> Option<EditAction> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let command = key.modifiers.contains(KeyModifiers::SUPER);
+
+    match key.code {
+        KeyCode::Backspace if command => Some(EditAction::DeleteToStart),
+        KeyCode::Backspace if alt || control => Some(EditAction::DeleteWordBackward),
+        KeyCode::Backspace => Some(EditAction::Backspace),
+        KeyCode::Delete if command => Some(EditAction::DeleteToEnd),
+        KeyCode::Delete if alt || control => Some(EditAction::DeleteWordForward),
+        KeyCode::Delete => Some(EditAction::Delete),
+        KeyCode::Left if command => Some(EditAction::MoveStart),
+        KeyCode::Left if alt || control => Some(EditAction::MoveWordLeft),
+        KeyCode::Left => Some(EditAction::MoveLeft),
+        KeyCode::Right if command => Some(EditAction::MoveEnd),
+        KeyCode::Right if alt || control => Some(EditAction::MoveWordRight),
+        KeyCode::Right => Some(EditAction::MoveRight),
+        KeyCode::Home => Some(EditAction::MoveStart),
+        KeyCode::End => Some(EditAction::MoveEnd),
+        KeyCode::Up if command => Some(EditAction::MoveStart),
+        KeyCode::Down if command => Some(EditAction::MoveEnd),
+        KeyCode::Char('a') if control => Some(EditAction::MoveStart),
+        KeyCode::Char('e') if control => Some(EditAction::MoveEnd),
+        KeyCode::Char('u') if control => Some(EditAction::DeleteToStart),
+        KeyCode::Char('k') if control => Some(EditAction::DeleteToEnd),
+        KeyCode::Char('w') if control => Some(EditAction::DeleteWordBackward),
+        KeyCode::Char('b') if alt => Some(EditAction::MoveWordLeft),
+        KeyCode::Char('f') if alt => Some(EditAction::MoveWordRight),
+        KeyCode::Char('d') if alt => Some(EditAction::DeleteWordForward),
+        KeyCode::Char(character) if is_typing(key) => Some(EditAction::Insert(character)),
+        _ => None,
+    }
+}
+
+/// Apply an editing action to `value` and its byte `cursor`.
+fn apply_prompt_action(prompt: &mut Prompt, action: EditAction) {
+    match action {
+        EditAction::Insert(character) => prompt.insert(character),
+        EditAction::Backspace => prompt.backspace(),
+        EditAction::Delete => prompt.delete(),
+        EditAction::DeleteWordBackward => prompt.delete_word_backward(),
+        EditAction::DeleteWordForward => prompt.delete_word_forward(),
+        EditAction::DeleteToStart => prompt.delete_to_start(),
+        EditAction::DeleteToEnd => prompt.delete_to_end(),
+        EditAction::MoveLeft => prompt.move_left(),
+        EditAction::MoveRight => prompt.move_right(),
+        EditAction::MoveWordLeft => prompt.move_word_left(),
+        EditAction::MoveWordRight => prompt.move_word_right(),
+        EditAction::MoveStart => prompt.cursor = 0,
+        EditAction::MoveEnd => prompt.cursor = prompt.value.len(),
+    }
 }
 
 /// Append a slash to directories in status messages.
@@ -185,23 +345,14 @@ impl App {
                 self.error = None;
             }
             KeyCode::Enter => return self.submit_prompt(),
-            KeyCode::Backspace => {
-                prompt.backspace();
-                self.error = None;
+            _ => {
+                if let Some(action) = edit_action(&key) {
+                    apply_prompt_action(prompt, action);
+                    if action.mutates() {
+                        self.error = None;
+                    }
+                }
             }
-            KeyCode::Delete => {
-                prompt.delete();
-                self.error = None;
-            }
-            KeyCode::Left => prompt.move_left(),
-            KeyCode::Right => prompt.move_right(),
-            KeyCode::Home => prompt.cursor = 0,
-            KeyCode::End => prompt.cursor = prompt.value.len(),
-            KeyCode::Char(c) if is_typing(&key) => {
-                prompt.insert(c);
-                self.error = None;
-            }
-            _ => {}
         }
         Vec::new()
     }
@@ -472,12 +623,12 @@ fn is_quit_key(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
-/// Whether `key` is a plain typing or answer key: any `Char` without Ctrl or
-/// Alt held. Shift is allowed so shifted letters still type and `Y`/`N` still
-/// answer on terminals that report the Shift modifier.
+/// Whether `key` is a plain typing or answer key: any `Char` without Ctrl,
+/// Alt, or Cmd held. Shift is allowed so shifted letters still type and
+/// `Y`/`N` still answer on terminals that report the Shift modifier.
 pub(super) fn is_typing(key: &KeyEvent) -> bool {
     !key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
 /// Whether `key` is a plain `y`/`n` answer, without Ctrl or Alt held.
