@@ -28,6 +28,10 @@ pub struct SearchView {
     pub viewport: usize,
     /// Current terminal width.
     pub width: u16,
+    /// Identifies the background body build that belongs to this view.
+    pub request_id: u64,
+    /// Whether the full-body snapshot is still loading in the background.
+    pub body_pending: bool,
 }
 
 impl SearchView {
@@ -42,6 +46,33 @@ impl SearchView {
             scroll: 0,
             viewport: height.saturating_sub(SEARCH_CHROME_ROWS) as usize,
             width,
+            request_id: 0,
+            body_pending: false,
+        }
+    }
+
+    /// Create a search view while the background full-body snapshot loads.
+    pub fn loading(snapshot: Snapshot, width: u16, height: u16, request_id: u64) -> Self {
+        let mut view = Self::new(snapshot, width, height);
+        view.request_id = request_id;
+        view.body_pending = true;
+        view
+    }
+
+    /// Replace the snapshot without losing the cursor's selected result.
+    pub fn replace_snapshot(&mut self, snapshot: Snapshot, body_pending: bool) {
+        let selected = self.cursor_result().map(|result| result.relative.clone());
+        self.snapshot = snapshot;
+        self.body_pending = body_pending;
+        self.refresh_results();
+        if let Some(selected) = selected
+            && let Some(index) = self
+                .results
+                .iter()
+                .position(|result| result.relative == selected)
+        {
+            self.cursor = index;
+            self.ensure_cursor_visible();
         }
     }
 
@@ -259,14 +290,27 @@ impl SearchView {
 }
 
 impl App {
-    /// Open search over the browser with a fresh read-once vault snapshot.
-    pub(super) fn open_search(&mut self) {
-        let snapshot = Snapshot::scan(&self.root);
-        self.search = Some(SearchView::new(
+    /// Open search immediately using metadata from the link index, and queue
+    /// a background full scan (note bodies and allowed code filenames).
+    pub(super) fn open_search(&mut self) -> Vec<Effect> {
+        self.search_request = self.search_request.wrapping_add(1);
+        let request_id = self.search_request;
+        let snapshot = if self.index_ready {
+            Snapshot::from_index(&self.index)
+        } else {
+            Snapshot::empty()
+        };
+        self.search = Some(SearchView::loading(
             snapshot,
             self.terminal_width,
             self.terminal_height,
+            request_id,
         ));
+        vec![Effect::BuildSearch {
+            root: self.root.clone(),
+            code: self.code_extensions.clone(),
+            request_id,
+        }]
     }
 
     /// Route keys while the search view is open.
@@ -315,7 +359,8 @@ impl App {
         Vec::new()
     }
 
-    /// Close search and open the cursor result in the reader at its best hit.
+    /// Close search and open the cursor result: code files in the code
+    /// viewer at the top, notes in the reader at their best hit.
     fn open_search_result(&mut self) {
         let Some(result) = self
             .search
@@ -326,6 +371,10 @@ impl App {
         };
         self.search = None;
         let path = self.root.join(&result.relative);
+        if result.is_code {
+            self.open_code(&path);
+            return;
+        }
         self.open_reader(&path);
         let Some(reader) = self.reader.as_mut() else {
             return;
@@ -403,6 +452,7 @@ mod tests {
                 relative: std::path::PathBuf::from(format!("{index}.md")),
                 path: format!("{index}.md"),
                 title: format!("{index}"),
+                is_code: false,
                 snippet: Default::default(),
                 best_hit: BestHit::Title,
                 score: 1,

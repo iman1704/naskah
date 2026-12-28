@@ -19,7 +19,7 @@ const MIN_SUMMARY_WIDTH: u16 = 40;
 const PREFIX_WIDTH: usize = 4;
 const COLUMN_GAP: usize = 2;
 const MIN_SNIPPET_WIDTH: usize = 8;
-const HINT: &str = "type to search titles, paths, headings and text";
+const HINT: &str = "type to search titles, paths, filenames and text";
 
 /// Minimum width showing result snippets (dropped first on narrow terminals).
 pub const SNIPPET_MIN_WIDTH: u16 = 56;
@@ -40,7 +40,7 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     draw_query(frame, search, theme, areas.query);
     draw_body(frame, search, theme, areas.body);
     draw_rule(frame, theme, areas.rule);
-    draw_help(frame, theme, areas.help);
+    draw_help(frame, search, theme, areas.help);
 }
 
 fn draw_header(frame: &mut Frame, app: &App, search: &SearchView, theme: &Theme, area: Rect) {
@@ -188,7 +188,11 @@ fn draw_body(frame: &mut Frame, search: &SearchView, theme: &Theme, area: Rect) 
         return;
     }
     if search.results.is_empty() {
-        let message = format!("no notes match \"{}\"", search.query.trim());
+        let message = if search.body_pending {
+            "searching vault…".to_owned()
+        } else {
+            format!("no matches \"{}\"", search.query.trim())
+        };
         draw_message(frame, &message, theme.empty(), area);
         return;
     }
@@ -256,18 +260,47 @@ fn draw_result_row(
 
     let mut spans = Vec::new();
     let mut used = 0usize;
-    if used < width {
-        spans.push(Span::styled(if is_cursor { "▌" } else { " " }, rail_style));
-        used += 1;
-    }
-    if used < width {
-        spans.push(Span::styled("≡", glyph_style));
-        used += 1;
-    }
-    let gap = 2.min(width.saturating_sub(used));
-    if gap > 0 {
-        spans.push(Span::styled(" ".repeat(gap), base));
-        used += gap;
+    if result.is_code {
+        // Code rows show the two-cell `</` glyph. Like the browser list, the
+        // cursor row borrows one of the trailing offset cells for its rail so
+        // titles stay in the same column.
+        let cells: [(&str, Style); 4] = if is_cursor {
+            [
+                ("▌", rail_style),
+                ("<", glyph_style),
+                ("/", glyph_style),
+                (" ", base),
+            ]
+        } else {
+            [
+                ("<", glyph_style),
+                ("/", glyph_style),
+                ("  ", base),
+                ("", base),
+            ]
+        };
+        for (text, style) in cells {
+            if used >= width || text.is_empty() {
+                continue;
+            }
+            let text = text::truncate_right(text, width - used);
+            used += UnicodeWidthStr::width(text.as_str());
+            spans.push(Span::styled(text, style));
+        }
+    } else {
+        if used < width {
+            spans.push(Span::styled(if is_cursor { "▌" } else { " " }, rail_style));
+            used += 1;
+        }
+        if used < width {
+            spans.push(Span::styled("≡", glyph_style));
+            used += 1;
+        }
+        let gap = 2.min(width.saturating_sub(used));
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), base));
+            used += gap;
+        }
     }
     debug_assert_eq!(used.min(width), PREFIX_WIDTH.min(width));
 
@@ -302,7 +335,8 @@ fn push_columns(
     match_style: Style,
 ) {
     let show_path = width >= PATH_MIN_WIDTH;
-    let show_snippet = width >= SNIPPET_MIN_WIDTH;
+    // Code files have no body snippet: they are matched by filename only.
+    let show_snippet = width >= SNIPPET_MIN_WIDTH && !result.is_code;
 
     let path_full_width = UnicodeWidthStr::width(result.path.as_str());
     let path_budget = if show_path {
@@ -407,11 +441,11 @@ fn draw_rule(frame: &mut Frame, theme: &Theme, area: Rect) {
     frame.render_widget(Paragraph::new(Span::styled(rule, theme.summary())), area);
 }
 
-fn draw_help(frame: &mut Frame, theme: &Theme, area: Rect) {
+fn draw_help(frame: &mut Frame, search: &SearchView, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled("↑/↓", theme.help_key()),
         Span::styled(" move", theme.help_text()),
         Span::styled(" · ", theme.help_text()),
@@ -423,6 +457,9 @@ fn draw_help(frame: &mut Frame, theme: &Theme, area: Rect) {
         Span::styled(" · ", theme.help_text()),
         Span::styled("Esc", theme.help_key()),
         Span::styled(" back", theme.help_text()),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    ];
+    if search.body_pending {
+        spans.push(Span::styled(" · indexing vault…", theme.help_text()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

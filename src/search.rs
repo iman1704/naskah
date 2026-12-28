@@ -1,12 +1,14 @@
 //! Vault-wide search snapshot, weighted scoring, ranking, and best-hit snippets.
 //!
 //! Opening search reads every visible markdown note once into a process-local
-//! [`Snapshot`]. Queries run entirely in memory against that snapshot: the
-//! whole trimmed query must appear as one case-insensitive, NFC-normalised
-//! substring of a field (no fuzzy matching, tokenising, regex, or diacritic
-//! folding). Results are ranked by a weighted field score with deterministic
-//! tie-breaks, and each result carries the best-hit field plus a sanitised
-//! one-line snippet.
+//! [`Snapshot`]. When code visibility is configured, the files allowed by
+//! [`crate::browser::CodeExtensions`] join the snapshot by filename only —
+//! their bodies are never read. Queries run entirely in memory against that
+//! snapshot: the whole trimmed query must appear as one case-insensitive,
+//! NFC-normalised substring of a field (no fuzzy matching, tokenising,
+//! regex, or diacritic folding). Results are ranked by a weighted field
+//! score with deterministic tie-breaks, and each result carries the best-hit
+//! field plus a sanitised one-line snippet.
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,10 +16,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use memchr::memmem::Finder;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::links::extract;
+use crate::browser::CodeExtensions;
+use crate::links::{NoteIndex, extract};
 use crate::note_meta;
 
 /// Title field score: as large as the capped body contribution (10 × 10).
@@ -35,7 +39,8 @@ const BODY_WEIGHT: usize = 10;
 /// Maximum number of body occurrences that add to the score.
 const BODY_CAP: usize = 10;
 
-/// A read-once snapshot of every visible markdown note under a vault root.
+/// A read-once snapshot of every visible markdown note under a vault root,
+/// plus filename-only entries for the code files the caller allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     notes: Vec<SnapshotNote>,
@@ -46,16 +51,31 @@ pub struct Snapshot {
 struct SnapshotNote {
     /// Path relative to the vault root, used for opening the note.
     relative: PathBuf,
+    /// Whether this entry is a code file matched by filename only.
+    is_code: bool,
     /// Vault-relative path with `/` separators, used for matching and display.
     path: String,
+    /// `path` NFC-normalised and lowercased, precomputed for searching.
+    path_norm: String,
     /// First H1, else the filename stem.
     title: String,
+    /// `title` NFC-normalised and lowercased, precomputed for searching.
+    title_norm: String,
     /// Heading texts in document order.
     headings: Vec<String>,
-    /// Normalised one-line front-matter description, when present.
+    /// `headings` NFC-normalised and lowercased, precomputed for searching.
+    headings_norm: Vec<String>,
+    /// One-line front-matter description, when present.
     description: Option<String>,
-    /// Body source lines after a valid front-matter block is removed.
-    body_lines: Vec<String>,
+    /// `description` NFC-normalised and lowercased, precomputed for searching.
+    description_norm: Option<String>,
+    /// Body source after a valid front-matter block is removed.
+    body: String,
+    /// Whole `body` NFC-normalised and lowercased once, precomputed for
+    /// searching. NFC/lowercasing cannot introduce or remove `\n` (a newline
+    /// is its own composition boundary), so `body_norm` lines align 1:1 with
+    /// `body` lines when both are split by `\n`.
+    body_norm: String,
     /// Zero-based source line index of the first body line.
     body_start_line: usize,
     /// Modification time for the recency tie-break.
@@ -69,8 +89,11 @@ pub struct SearchResult {
     pub relative: PathBuf,
     /// Vault-relative path with `/` separators.
     pub path: String,
-    /// Note title (first H1, else filename stem).
+    /// Note title (first H1, else filename stem); for code files, the
+    /// filename with its extension.
     pub title: String,
+    /// Whether this result is a code file matched by filename only.
+    pub is_code: bool,
     /// Sanitised one-line snippet with the matched range when applicable.
     pub snippet: Snippet,
     /// The highest-weight field the query matched, with landing details.
@@ -134,18 +157,69 @@ impl Snapshot {
     /// dangling symlinks skipped. Unreadable or non-UTF-8 files are skipped
     /// silently.
     pub fn scan(root: &Path) -> Self {
+        Self::scan_with(root, &CodeExtensions::markdown_only())
+    }
+
+    /// Like [`Self::scan`], but also records the non-markdown files allowed
+    /// by `code` after its exclusions by filename only: their bodies are
+    /// never read, headings and description stay empty, and the filename
+    /// (with extension) is the title. The markdown-only default keeps the
+    /// scan notes-only, and exclusions never hide markdown notes.
+    pub fn scan_with(root: &Path, code: &CodeExtensions) -> Self {
         let mut notes = Vec::new();
         let mut visited = HashSet::new();
-        walk(root, Path::new(""), &mut visited, &mut notes);
+        walk(root, Path::new(""), &mut visited, &mut notes, code);
         Self { notes }
     }
 
-    /// Number of notes in the snapshot.
+    /// Build the metadata-only snapshot from an already scanned link index.
+    ///
+    /// Titles, paths, headings, descriptions, and modification times are
+    /// copied from the index without filesystem reads. Body text is empty
+    /// until a full [`Self::scan`] replaces this snapshot.
+    pub fn from_index(index: &NoteIndex) -> Self {
+        let notes = index
+            .notes()
+            .map(|(relative, note)| {
+                let path = relative.to_string_lossy().replace('\\', "/");
+                let headings: Vec<String> = note
+                    .headings
+                    .iter()
+                    .map(|heading| heading.text.clone())
+                    .collect();
+                let description = note.description.clone();
+                SnapshotNote {
+                    relative: relative.to_path_buf(),
+                    is_code: false,
+                    path_norm: normalize(&path),
+                    path,
+                    title_norm: normalize(&note.title),
+                    title: note.title.clone(),
+                    headings_norm: headings.iter().map(|heading| normalize(heading)).collect(),
+                    headings,
+                    description_norm: description.as_deref().map(normalize),
+                    description,
+                    body_norm: String::new(),
+                    body: String::new(),
+                    body_start_line: 0,
+                    modified: note.modified,
+                }
+            })
+            .collect();
+        Self { notes }
+    }
+
+    /// An empty snapshot used while the link index is still loading.
+    pub fn empty() -> Self {
+        Self { notes: Vec::new() }
+    }
+
+    /// Number of entries (notes and code files) in the snapshot.
     pub fn len(&self) -> usize {
         self.notes.len()
     }
 
-    /// Whether the snapshot has no notes.
+    /// Whether the snapshot has no entries.
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
     }
@@ -164,11 +238,12 @@ impl Snapshot {
         if needle.is_empty() {
             return Vec::new();
         }
+        let finder = Finder::new(&needle);
 
         let mut candidates: Vec<Candidate<'_>> = self
             .notes
             .iter()
-            .filter_map(|note| score_note(note, &needle))
+            .filter_map(|note| score_note(note, &needle, &finder))
             .collect();
 
         candidates.sort_by(|a, b| {
@@ -186,6 +261,7 @@ impl Snapshot {
                 relative: candidate.note.relative.clone(),
                 path: candidate.note.path.clone(),
                 title: candidate.note.title.clone(),
+                is_code: candidate.note.is_code,
                 snippet: candidate.snippet,
                 best_hit: candidate.best_hit,
                 score: candidate.score,
@@ -194,19 +270,24 @@ impl Snapshot {
     }
 }
 
-fn score_note<'a>(note: &'a SnapshotNote, needle: &str) -> Option<Candidate<'a>> {
-    let title_norm = normalize(&note.title);
-    let title_hit = title_norm.contains(needle);
+fn score_note<'a>(
+    note: &'a SnapshotNote,
+    needle: &str,
+    finder: &Finder<'_>,
+) -> Option<Candidate<'a>> {
+    let title_hit = finder.find(note.title_norm.as_bytes()).is_some();
 
-    let path_norm = normalize(&note.path);
-    let path_hit = path_norm.contains(needle);
+    // Code files match their filename only: the parent folders in the path
+    // must not surface them, and there is no body text to search.
+    let path_hit = !note.is_code && finder.find(note.path_norm.as_bytes()).is_some();
 
     let mut heading_hits = 0usize;
     let mut best_heading: Option<(String, usize)> = None;
-    for (index, heading) in note.headings.iter().enumerate() {
-        if normalize(heading).contains(needle) {
+    for (index, heading_norm) in note.headings_norm.iter().enumerate() {
+        if finder.find(heading_norm.as_bytes()).is_some() {
             heading_hits += 1;
             if best_heading.is_none() {
+                let heading = &note.headings[index];
                 let occurrence = note.headings[..index]
                     .iter()
                     .filter(|previous| *previous == heading)
@@ -216,17 +297,19 @@ fn score_note<'a>(note: &'a SnapshotNote, needle: &str) -> Option<Candidate<'a>>
         }
     }
 
-    let description_norm = note.description.as_deref().map(normalize);
-    let description_hit = description_norm
+    let description_hit = note
+        .description_norm
         .as_deref()
-        .is_some_and(|text| text.contains(needle));
+        .is_some_and(|text| finder.find(text.as_bytes()).is_some());
 
     let mut body_occurrences = 0usize;
     let mut first_matching_line: Option<(usize, &str)> = None;
-    for (index, line) in note.body_lines.iter().enumerate() {
-        let count = count_occurrences(&normalize(line), needle);
+    // `body_norm` lines align 1:1 with `body` lines, so matches are counted on
+    // the normalised text while the hit keeps the original line text.
+    for (index, (line, line_norm)) in note.body_lines().zip(note.body_norm.lines()).enumerate() {
+        let count = count_with_finder(line_norm, finder);
         if count > 0 && first_matching_line.is_none() {
-            first_matching_line = Some((index, line.as_str()));
+            first_matching_line = Some((index, line));
         }
         body_occurrences += count;
     }
@@ -280,8 +363,8 @@ fn score_note<'a>(note: &'a SnapshotNote, needle: &str) -> Option<Candidate<'a>>
 fn build_snippet(note: &SnapshotNote, best_hit: &BestHit, needle: &str) -> Snippet {
     match best_hit {
         BestHit::Title | BestHit::Path => note
-            .body_lines
-            .first()
+            .body_lines()
+            .next()
             .map(|line| snippet_for_text(line, needle, false))
             .unwrap_or_default(),
         BestHit::Heading { text, .. } => snippet_for_text(text, needle, true),
@@ -323,21 +406,28 @@ fn normalize(text: &str) -> String {
     text.nfc().collect::<String>().to_lowercase()
 }
 
-/// Count non-overlapping occurrences of `needle` in `haystack`.
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
+/// Count non-overlapping occurrences of the finder's needle in `haystack`.
+fn count_with_finder(haystack: &str, finder: &Finder<'_>) -> usize {
+    let needle = finder.needle();
     if needle.is_empty() {
         return 0;
     }
     let mut count = 0;
     let mut start = 0;
     while start <= haystack.len() {
-        let Some(offset) = haystack[start..].find(needle) else {
+        let Some(offset) = finder.find(&haystack.as_bytes()[start..]) else {
             break;
         };
         count += 1;
         start += offset + needle.len();
     }
     count
+}
+
+/// Count non-overlapping occurrences of a `needle` string in `haystack`.
+#[cfg(test)]
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    count_with_finder(haystack, &Finder::new(needle))
 }
 
 /// Find the first match of an already-normalised `needle` in `text`, returning
@@ -471,6 +561,7 @@ fn walk(
     relative: &Path,
     visited: &mut HashSet<PathBuf>,
     notes: &mut Vec<SnapshotNote>,
+    code: &CodeExtensions,
 ) {
     let Ok(canonical) = fs::canonicalize(dir) else {
         return;
@@ -502,12 +593,13 @@ fn walk(
         };
         let child_relative = relative.join(&name);
         if metadata.is_dir() {
-            walk(&path, &child_relative, visited, notes);
-        } else if metadata.is_file()
-            && is_markdown(Path::new(&name))
-            && let Some(note) = read_note(&path, child_relative, metadata.modified().ok())
-        {
-            notes.push(note);
+            walk(&path, &child_relative, visited, notes, code);
+        } else if metadata.is_file() && is_markdown(Path::new(&name)) {
+            if let Some(note) = read_note(&path, child_relative, metadata.modified().ok()) {
+                notes.push(note);
+            }
+        } else if metadata.is_file() && code.allows(&name) {
+            notes.push(code_entry(&name, child_relative, metadata.modified().ok()));
         }
     }
 }
@@ -519,24 +611,66 @@ fn read_note(path: &Path, relative: PathBuf, modified: Option<SystemTime>) -> Op
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let extracted = extract(&source, &stem, false);
-    let description = note_meta::parse(&source).description;
+    let description = note_meta::parse_description(&source);
     let (body, body_start_line) = body_after_front_matter(&source);
-    let body_lines: Vec<String> = body.lines().map(str::to_owned).collect();
     let display_path = relative.to_string_lossy().replace('\\', "/");
+    let headings: Vec<String> = extracted
+        .headings
+        .into_iter()
+        .map(|heading| heading.text)
+        .collect();
+    let body = body.to_owned();
     Some(SnapshotNote {
         relative,
+        is_code: false,
+        path_norm: normalize(&display_path),
         path: display_path,
+        title_norm: normalize(&extracted.title),
         title: extracted.title,
-        headings: extracted
-            .headings
-            .into_iter()
-            .map(|heading| heading.text)
-            .collect(),
+        headings_norm: headings.iter().map(|heading| normalize(heading)).collect(),
+        headings,
+        description_norm: description.as_deref().map(normalize),
         description,
-        body_lines,
+        body_norm: normalize(&body),
+        body,
         body_start_line,
         modified,
     })
+}
+
+/// A filename-only snapshot entry for a visible code file. The body is
+/// deliberately not read: the filename (with extension) is the title, so
+/// code files match at title weight and nothing else.
+fn code_entry(
+    name: &std::ffi::OsStr,
+    relative: PathBuf,
+    modified: Option<SystemTime>,
+) -> SnapshotNote {
+    let path = relative.to_string_lossy().replace('\\', "/");
+    let title = name.to_string_lossy().into_owned();
+    SnapshotNote {
+        relative: relative.clone(),
+        is_code: true,
+        path_norm: normalize(&path),
+        path,
+        title_norm: normalize(&title),
+        title,
+        headings_norm: Vec::new(),
+        headings: Vec::new(),
+        description_norm: None,
+        description: None,
+        body_norm: String::new(),
+        body: String::new(),
+        body_start_line: 0,
+        modified,
+    }
+}
+
+impl SnapshotNote {
+    /// Body lines view without storing one allocation per line.
+    fn body_lines(&self) -> std::str::Lines<'_> {
+        self.body.lines()
+    }
 }
 
 #[cfg(test)]
@@ -556,16 +690,25 @@ mod tests {
         body: &[&str],
         modified: Option<SystemTime>,
     ) -> SnapshotNote {
+        let headings: Vec<String> = headings
+            .iter()
+            .map(|heading| (*heading).to_owned())
+            .collect();
+        let body = body.join("\n");
+        let description = description.map(str::to_owned);
         SnapshotNote {
             relative: PathBuf::from(path),
+            is_code: false,
+            path_norm: normalize(path),
             path: path.to_owned(),
+            title_norm: normalize(title),
             title: title.to_owned(),
-            headings: headings
-                .iter()
-                .map(|heading| (*heading).to_owned())
-                .collect(),
-            description: description.map(str::to_owned),
-            body_lines: body.iter().map(|line| (*line).to_owned()).collect(),
+            headings_norm: headings.iter().map(|heading| normalize(heading)).collect(),
+            headings,
+            description_norm: description.as_deref().map(normalize),
+            description,
+            body_norm: normalize(&body),
+            body,
             body_start_line: 0,
             modified,
         }
@@ -1032,5 +1175,82 @@ mod tests {
         assert_eq!(results[0].title, "Plain name");
         assert_eq!(results[0].best_hit, BestHit::Title);
         assert_eq!(results[0].snippet.text, "no heading here");
+    }
+
+    #[test]
+    fn code_files_are_excluded_by_default_and_match_filename_at_title_weight() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("projects")).expect("create dir");
+        fs::write(root.join("projects/main.rs"), "fn hidden_needle() {}\n").expect("write code");
+        fs::write(root.join("readme.md"), "# Projects\n\nbody\n").expect("write note");
+
+        // The markdown-only default keeps code files out of the snapshot.
+        let markdown_only = Snapshot::scan(root);
+        assert_eq!(markdown_only.len(), 1);
+        assert!(markdown_only.search("main").is_empty());
+
+        let allowed = CodeExtensions::parse(["rs"]);
+        let snapshot = Snapshot::scan_with(root, &allowed);
+        assert_eq!(snapshot.len(), 2);
+
+        // The filename with extension matches as a title at weight 100, with
+        // no body snippet.
+        let results = snapshot.search("main.rs");
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_code);
+        assert_eq!(results[0].title, "main.rs");
+        assert_eq!(results[0].best_hit, BestHit::Title);
+        assert_eq!(results[0].score, TITLE_WEIGHT);
+        assert_eq!(results[0].snippet.text, "");
+        assert_eq!(results[0].snippet.matched, None);
+
+        // Body text and parent folders are not searched for code files.
+        assert!(snapshot.search("hidden_needle").is_empty());
+        assert!(
+            snapshot
+                .search("projects")
+                .iter()
+                .all(|result| !result.is_code),
+            "a code file must not match through its parent folder"
+        );
+
+        // The configured extension filter still applies.
+        let filter = CodeExtensions::parse(["py"]);
+        assert!(Snapshot::scan_with(root, &filter).search("main").is_empty());
+    }
+
+    #[test]
+    fn code_scan_with_star_skips_hidden_and_dangling_and_reads_no_bodies() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).expect("create src");
+        fs::write(root.join("src/lib.rs"), "needle body\n").expect("write code");
+        fs::write(root.join("Makefile"), "needle body\n").expect("write code");
+        fs::write(root.join(".hidden.rs"), "needle body\n").expect("write hidden");
+        fs::write(root.join("note.md"), "# Note\n").expect("write note");
+        fs::write(root.join("binary.dat"), [0xff, 0xfe, 0x00]).expect("write binary");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("missing.rs"), root.join("dangling.rs")).expect("dangling");
+        }
+
+        let all = CodeExtensions::parse(["*"]);
+        let snapshot = Snapshot::scan_with(root, &all);
+
+        // Bodies are never searched for code files, even binary ones.
+        assert!(snapshot.search("needle").is_empty());
+
+        let mut found = Vec::new();
+        for query in ["lib.rs", "makefile", "binary", "hidden", "dangling"] {
+            for result in snapshot.search(query) {
+                assert!(result.is_code);
+                found.push(result.path);
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["Makefile", "binary.dat", "src/lib.rs"]);
     }
 }

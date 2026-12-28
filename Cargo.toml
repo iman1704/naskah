@@ -14,15 +14,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
 image = "0.25.10"
+memchr = "2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "crossterm_0_29"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-syntect = { version = "5.2", default-features = false, features = ["parsing", "regex-fancy"] }
+syntect = { version = "5.2", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes"] }
 thiserror = "2"
 toml = "1"
 notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false }
 pulldown-cmark-mdcat = { version = "2.21", default-features = false, features = ["ratatui"] }
+ratatui-image = { version = "11.0", default-features = false, features = ["crossterm"] }
 resvg = { version = "0.43", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1"

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::extract::{Heading, RawLink, extract};
+use crate::note_meta::parse_description;
 
 /// A non-fatal problem found while scanning the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct Diagnostic {
 pub struct IndexedNote {
     /// First H1, or the filename stem when there is no H1.
     pub title: String,
+    /// Normalized one-line front-matter `description`, when present.
+    pub description: Option<String>,
     /// Headings in document order with unique slugs.
     pub headings: Vec<Heading>,
     /// Followable Tier 0 links in document order; the index is the ordinal.
@@ -50,14 +53,19 @@ impl NoteIndex {
     /// follows directory symlinks with a canonical-path loop guard. Missing,
     /// unreadable, or non-UTF-8 entries become diagnostics and are skipped.
     pub fn scan(root: &Path, wikilinks: bool) -> Self {
-        let mut index = Self {
+        let mut index = Self::empty(root, wikilinks);
+        index.rescan();
+        index
+    }
+
+    /// An unscanned index for `root`; populate with [`Self::rescan`] later.
+    pub fn empty(root: &Path, wikilinks: bool) -> Self {
+        Self {
             root: root.to_path_buf(),
             wikilinks,
             notes: BTreeMap::new(),
             diagnostics: Vec::new(),
-        };
-        index.rescan();
-        index
+        }
     }
 
     /// Reconcile the index with the vault on disk without reparsing unchanged
@@ -367,6 +375,7 @@ impl NoteIndex {
             relative,
             IndexedNote {
                 title: extracted.title,
+                description: parse_description(&source),
                 headings: extracted.headings,
                 links: extracted.links,
                 modified,
@@ -468,6 +477,70 @@ mod tests {
 
         assert_eq!(index.len(), 1);
         assert!(index.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn indexes_normalized_front_matter_descriptions() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        write(
+            &root.join("With.md"),
+            "---\ndescription: \"  A   short\\n guide \"\n---\n# With\n",
+        );
+        write(&root.join("Without.md"), "# Without\n\ndescription: body\n");
+        write(
+            &root.join("Broken.md"),
+            "---\ndescription: [bad\n---\n# Broken\n",
+        );
+
+        let index = NoteIndex::scan(root, true);
+
+        assert_eq!(
+            index
+                .note(Path::new("With.md"))
+                .and_then(|note| note.description.as_deref()),
+            Some("A short guide")
+        );
+        assert_eq!(
+            index.note(Path::new("Without.md")).unwrap().description,
+            None
+        );
+        assert_eq!(
+            index.note(Path::new("Broken.md")).unwrap().description,
+            None
+        );
+    }
+
+    #[test]
+    fn refresh_updates_indexed_descriptions() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let path = root.join("note.md");
+        write(&path, "---\ndescription: First\n---\n# Note\n");
+        let mut index = NoteIndex::scan(root, true);
+        assert_eq!(
+            index
+                .note(Path::new("note.md"))
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("First")
+        );
+
+        write(&path, "---\ndescription: Second\n---\n# Note\n");
+        index.refresh_path(&path);
+        assert_eq!(
+            index
+                .note(Path::new("note.md"))
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Second")
+        );
+
+        write(&path, "# Note without front matter\n");
+        index.reindex_file(&path);
+        assert_eq!(index.note(Path::new("note.md")).unwrap().description, None);
     }
 
     #[test]

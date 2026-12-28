@@ -150,12 +150,33 @@ pub struct App {
     pub watcher_error: Option<String>,
     /// Set when the event loop should exit.
     pub should_quit: bool,
+    /// Whether the link index has been fully scanned at least once.
+    pub index_ready: bool,
+    /// Paths with a background metadata load in flight.
+    pub meta_pending: HashSet<PathBuf>,
+    /// Directory whose folder scans are in flight; scans are tokened by it.
+    pub pending_scan_dir: Option<PathBuf>,
+    /// Folders of the current listing still awaiting a background scan.
+    pub pending_folders: HashSet<PathBuf>,
+    /// Effects queued while no update was running (deferred loads).
+    pub pending_effects: Vec<crate::app::Effect>,
+    /// Whether a background index build is in flight.
+    pub index_pending: bool,
+    /// Whether the terminal image probe has completed (picker may still be
+    /// `None` for text-fallback terminals). Readers opened before this show
+    /// alt text only; the event loop re-opens them once the probe lands.
+    pub picker_ready: bool,
+    /// Last search request id; background snapshots for older ids are ignored.
+    pub search_request: u64,
 }
 
 impl App {
     /// Create a browser for `notes_dir` with an initial listing.
     pub fn new(notes_dir: PathBuf, entries: Vec<Entry>) -> Self {
-        let index = NoteIndex::scan(&notes_dir, true);
+        // Deferred: the full index is built off the critical path and
+        // delivered via Msg::IndexLoaded; an empty placeholder keeps link
+        // calls safe (they no-op until ready).
+        let index = NoteIndex::empty(&notes_dir, true);
         Self {
             root: notes_dir.clone(),
             notes_dir,
@@ -196,7 +217,34 @@ impl App {
             theme: Theme::default(),
             watcher_error: None,
             should_quit: false,
+            index_ready: false,
+            meta_pending: HashSet::new(),
+            pending_scan_dir: None,
+            pending_folders: HashSet::new(),
+            pending_effects: Vec::new(),
+            index_pending: false,
+            picker_ready: false,
+            search_request: 0,
         }
+    }
+
+    /// Install the probed terminal picker, re-opening the current reader so
+    /// its image mode picks up the real protocol. Returns whether a reader
+    /// was re-opened (the event loop must redraw).
+    pub fn set_image_picker(&mut self, picker: Option<ImagePicker>) -> bool {
+        self.image_picker = picker;
+        self.picker_ready = true;
+        let Some(path) = self
+            .reader
+            .as_ref()
+            .map(|reader| reader.path().to_path_buf())
+        else {
+            return false;
+        };
+        if self.zellij_painter {
+            return false;
+        }
+        self.open_reader_keep_history(&path)
     }
 
     /// List rows with section labels and the gap between groups.
@@ -318,11 +366,46 @@ impl App {
             self.scroll = 0;
         }
 
-        self.load_visible_note_meta();
+        if let Some(effect) = self.request_visible_meta() {
+            self.pending_effects.push(effect);
+        }
+        if let Some(effect) = self.request_folder_scans() {
+            self.pending_effects.push(effect);
+        }
     }
 
-    /// Load metadata for the note rows currently visible in the viewport.
-    fn load_visible_note_meta(&mut self) {
+    /// Drain deferred effects queued during state changes.
+    pub fn take_pending_effects(&mut self) -> Vec<crate::app::Effect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Queue a background full-index build for the current vault/settings.
+    /// No-ops while one is in flight or when already ready with the same
+    /// wikilink setting.
+    pub fn request_index(&mut self) {
+        if self.index_pending || (self.index_ready && self.index.wikilinks() == self.wikilinks) {
+            return;
+        }
+        self.index_pending = true;
+        self.pending_effects.push(crate::app::Effect::BuildIndex {
+            root: self.root.clone(),
+            wikilinks: self.wikilinks,
+        });
+    }
+
+    /// Queue background loads for visible notes and unscanned folders.
+    pub(crate) fn queue_visible_meta_and_scans(&mut self) {
+        if let Some(effect) = self.request_visible_meta() {
+            self.pending_effects.push(effect);
+        }
+        if let Some(effect) = self.request_folder_scans() {
+            self.pending_effects.push(effect);
+        }
+    }
+
+    /// Queue background metadata loads for visible notes that are neither
+    /// cached nor already in flight. Returns the load effect, if any.
+    pub(crate) fn request_visible_meta(&mut self) -> Option<crate::app::Effect> {
         let paths: Vec<PathBuf> = self
             .rows()
             .into_iter()
@@ -332,13 +415,38 @@ impl App {
                 ListRow::Entry(index) => self.entries.get(index),
                 _ => None,
             })
-            .filter(|entry| !entry.is_dir)
+            .filter(|entry| entry.is_note() && self.note_meta.cached(&entry.path).is_none())
+            .map(|entry| entry.path.clone())
+            .filter(|path| self.meta_pending.insert(path.clone()))
+            .collect();
+        if paths.is_empty() {
+            None
+        } else {
+            Some(crate::app::Effect::LoadNoteMeta { paths })
+        }
+    }
+
+    /// Queue background preview/count scans for folders in the current
+    /// listing that have none yet. Tokened by the listing's directory.
+    pub(crate) fn request_folder_scans(&mut self) -> Option<crate::app::Effect> {
+        if self.pending_scan_dir.as_deref() == Some(self.notes_dir.as_path()) {
+            return None;
+        }
+        let folders: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.is_dir && entry.children.is_none())
             .map(|entry| entry.path.clone())
             .collect();
-
-        for path in paths {
-            self.note_meta.get(&path);
+        if folders.is_empty() {
+            return None;
         }
+        self.pending_scan_dir = Some(self.notes_dir.clone());
+        self.pending_folders = folders.iter().cloned().collect();
+        Some(crate::app::Effect::ScanFolders {
+            dir: self.notes_dir.clone(),
+            folders,
+        })
     }
 
     /// Drop cached metadata for paths no longer in the current listing.
@@ -346,6 +454,47 @@ impl App {
         let entries = &self.entries;
         self.note_meta
             .retain(|path| entries.iter().any(|entry| entry.path == path));
+    }
+
+    /// Apply background folder scans for the listing tokened by `dir`.
+    /// Stale batches (navigated away meanwhile) are ignored.
+    pub fn apply_folder_scans(
+        &mut self,
+        dir: &std::path::Path,
+        scans: Vec<(PathBuf, crate::browser::FolderScan)>,
+    ) {
+        if self.pending_scan_dir.as_deref() != Some(dir) || dir != self.notes_dir.as_path() {
+            return;
+        }
+        for (path, scan) in scans {
+            self.pending_folders.remove(&path);
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.path == path && entry.is_dir)
+            {
+                entry.preview = scan.preview;
+                entry.children = Some(scan.children);
+            }
+        }
+        if self.pending_folders.is_empty() {
+            self.pending_scan_dir = None;
+        }
+    }
+
+    /// Insert background-loaded metadata, clearing the in-flight markers.
+    pub fn apply_note_meta_loaded(
+        &mut self,
+        loaded: Vec<(PathBuf, Option<crate::note_meta::NoteMeta>)>,
+    ) {
+        for (path, meta) in loaded {
+            self.meta_pending.remove(&path);
+            self.note_meta.insert_loaded(path, meta);
+        }
+        // Files that vanished read as None in the worker; clear them too so
+        // the paths are not queued forever.
+        self.meta_pending
+            .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
     }
 }
 

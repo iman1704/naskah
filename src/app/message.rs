@@ -4,8 +4,11 @@ use std::path::PathBuf;
 
 use crossterm::event::KeyEvent;
 
-use crate::browser::{BrowserError, Entry};
+use crate::browser::{BrowserError, CodeExtensions, Entry, FolderScan};
 use crate::history::Commit;
+use crate::links::NoteIndex;
+use crate::note_meta::NoteMeta;
+use crate::search::Snapshot;
 
 /// Input or filesystem result delivered to [`crate::app::App::update`].
 #[derive(Debug)]
@@ -33,6 +36,18 @@ pub enum Msg {
     RefreshLoaded { dir: PathBuf, entries: Vec<Entry> },
     /// A refresh (or the watcher itself) failed; the listing is unchanged.
     RefreshFailed { error: String },
+    /// A background link-index scan completed. `wikilinks` guards against
+    /// stale results after the setting changed meanwhile.
+    IndexLoaded { index: NoteIndex, wikilinks: bool },
+    /// Background metadata for visible notes arrived.
+    NoteMetaLoaded(Vec<(PathBuf, Option<NoteMeta>)>),
+    /// The background full search snapshot arrived for `request_id`.
+    SearchLoaded { snapshot: Snapshot, request_id: u64 },
+    /// Background folder preview/children scans arrived for `dir`'s listing.
+    FolderScansLoaded {
+        dir: PathBuf,
+        scans: Vec<(PathBuf, FolderScan)>,
+    },
     /// A history load requested by an effect completed.
     HistoryLoaded { commits: Vec<Commit> },
     /// A history load failed.
@@ -60,4 +75,18 @@ pub enum Effect {
     /// Load commits touching `path` from the local git log and report back
     /// with [`Msg::HistoryLoaded`] or [`Msg::HistoryLoadFailed`].
     LoadHistory { path: PathBuf },
+    /// Scan the vault into the link index off the critical path.
+    BuildIndex { root: PathBuf, wikilinks: bool },
+    /// Read the full search snapshot off the critical path. `code` carries
+    /// the configured code visibility so allowed code files join the scan
+    /// by filename only.
+    BuildSearch {
+        root: PathBuf,
+        code: CodeExtensions,
+        request_id: u64,
+    },
+    /// Load metadata for notes that are not cached yet.
+    LoadNoteMeta { paths: Vec<PathBuf> },
+    /// Compute previews/child counts for the folders of `dir`'s listing.
+    ScanFolders { dir: PathBuf, folders: Vec<PathBuf> },
 }

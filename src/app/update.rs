@@ -10,8 +10,16 @@ use crate::code::{self, CodeViewer};
 use crate::reader::Reader;
 
 impl App {
-    /// Apply one message and return effects for the event loop.
+    /// Apply one message, plus any effects queued during the state change
+    /// (background metadata/folder-scan/index loads), and return the
+    /// effects the event loop must run.
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let mut effects = self.handle(msg);
+        effects.extend(self.take_pending_effects());
+        effects
+    }
+
+    fn handle(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Key(key) => self.handle_key(key),
             Msg::Resize { width, height } => {
@@ -54,6 +62,44 @@ impl App {
             }
             Msg::RefreshFailed { error } => {
                 self.refresh_failed(error);
+                Vec::new()
+            }
+            Msg::IndexLoaded { index, wikilinks } => {
+                // Ignore results built for a superseded wikilink setting.
+                if wikilinks == self.wikilinks {
+                    self.index = index;
+                    self.index_ready = true;
+                    self.index_pending = false;
+                    if self
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.body_pending)
+                    {
+                        let snapshot = crate::search::Snapshot::from_index(&self.index);
+                        if let Some(search) = self.search.as_mut() {
+                            search.replace_snapshot(snapshot, true);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::NoteMetaLoaded(loaded) => {
+                self.apply_note_meta_loaded(loaded);
+                Vec::new()
+            }
+            Msg::SearchLoaded {
+                snapshot,
+                request_id,
+            } => {
+                if let Some(search) = self.search.as_mut()
+                    && search.request_id == request_id
+                {
+                    search.replace_snapshot(snapshot, false);
+                }
+                Vec::new()
+            }
+            Msg::FolderScansLoaded { dir, scans } => {
+                self.apply_folder_scans(&dir, scans);
                 Vec::new()
             }
             Msg::HistoryLoaded { commits } => {
@@ -105,8 +151,7 @@ impl App {
             if self.visual {
                 self.commit_visual();
             }
-            self.open_search();
-            return Vec::new();
+            return self.open_search();
         }
 
         if key.code == KeyCode::Char('t') {
@@ -222,6 +267,7 @@ impl App {
 
     /// Open a note in the reader without touching the navigation history.
     pub(super) fn open_reader_keep_history(&mut self, path: &Path) -> bool {
+        self.ensure_indexed(path);
         let open = if self.zellij_painter {
             Reader::open_zellij_with_theme_and_wikilinks(
                 path,

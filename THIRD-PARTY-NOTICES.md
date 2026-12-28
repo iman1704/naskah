@@ -40,5 +40,14 @@ to mdcat's terminal rendering behaviour.
 - **Copyright:** Tristan Hume <tristan@thume.ca>
 - **License text:** https://opensource.org/license/mit
 
+## memchr 2.8.4
+
+- **Repository:** [BurntSushi/memchr](https://github.com/BurntSushi/memchr)
+- **Used as:** an unmodified crates.io dependency for fast substring search
+- **License:** MIT OR Apache-2.0
+- **Copyright:** Andrew Gallant <jamslam@gmail.com>
+- **License texts:** https://opensource.org/license/mit and
+  https://www.apache.org/licenses/LICENSE-2.0
+
 The MIT license covering Naskah's original code does not replace or supersede
 the licenses applicable to third-party components.

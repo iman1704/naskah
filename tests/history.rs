@@ -119,11 +119,12 @@ fn t_opens_history_from_the_browser_only() {
 
     let effects = press(&mut app, KeyCode::Char('t'));
 
-    assert_eq!(
-        effects,
-        [Effect::LoadHistory {
-            path: PathBuf::from("/notes"),
-        }]
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadHistory { path } if path == &PathBuf::from("/notes")
+        )),
+        "{effects:?} should request the history load"
     );
     let history = app.history.as_ref().expect("history open");
     assert_eq!(history.state, HistoryState::Loading);

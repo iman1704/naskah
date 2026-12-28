@@ -4,6 +4,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use naskah::app::{App, Effect, Msg};
 use naskah::browser;
+use naskah::links::NoteIndex;
 use tempfile::TempDir;
 
 fn write(root: &Path, relative: &str, contents: &str) {
@@ -47,6 +48,12 @@ fn entry_app(root: &Path, selected: &str) -> App {
         .unwrap_or_else(|| panic!("missing browser entry {selected}"));
     press(&mut app, KeyCode::Enter);
     assert!(app.reader.is_some(), "reader did not open");
+    // The link index builds in the background now; deliver the scan the way
+    // the event loop would before the tests follow links through it.
+    app.update(Msg::IndexLoaded {
+        index: NoteIndex::scan(root, true),
+        wikilinks: true,
+    });
     app
 }
 

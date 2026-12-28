@@ -28,16 +28,26 @@ impl NoteMeta {
     }
 }
 
-/// Parse a note's front matter description and body word count.
+/// Parse only a note's front-matter description, without counting body words.
 ///
 /// Front matter starts on a `---` line at the top of the file and ends at the
 /// next `---` or `...` line. The block is parsed as YAML and only a top-level
 /// string `description` is used; malformed or missing front matter means no
-/// description. The body after a valid block supplies the word count.
+/// description.
+pub fn parse_description(text: &str) -> Option<String> {
+    let (front_matter, _) = split_front_matter(text);
+    front_matter.and_then(description_from_yaml)
+}
+
+/// Parse a note's front matter description and body word count.
+///
+/// The description follows [`parse_description`]; the body after a valid
+/// front-matter block supplies the word count.
 pub fn parse(text: &str) -> NoteMeta {
-    let (front_matter, body) = split_front_matter(text);
+    let description = parse_description(text);
+    let (_, body) = split_front_matter(text);
     NoteMeta {
-        description: front_matter.and_then(description_from_yaml),
+        description,
         words: body.split_whitespace().count(),
     }
 }
@@ -164,6 +174,21 @@ impl NoteMetaCache {
         self.entries.get(path).map(|cached| &cached.meta)
     }
 
+    /// Insert metadata loaded off the current thread. Re-stamps the file so
+    /// a later `get` re-reads it when it changed in the meantime; a file that
+    /// vanished is not cached.
+    pub fn insert_loaded(&mut self, path: PathBuf, meta: Option<NoteMeta>) {
+        let Some(meta) = meta else {
+            self.entries.remove(&path);
+            return;
+        };
+        let Some(stamp) = Stamp::read(&path) else {
+            self.entries.remove(&path);
+            return;
+        };
+        self.entries.insert(path, Cached { stamp, meta });
+    }
+
     /// Return metadata already loaded for `path` without touching the disk.
     pub fn cached(&self, path: &Path) -> Option<&NoteMeta> {
         self.entries.get(path).map(|cached| &cached.meta)
@@ -230,6 +255,34 @@ mod tests {
         let meta = parse("---\ndescription: never closed\n");
         assert_eq!(meta.description, None);
         assert_eq!(meta.words, 4);
+    }
+
+    #[test]
+    fn parse_description_reads_only_front_matter() {
+        assert_eq!(
+            parse_description("---\ndescription: \"  spaced:   value  \"\n---\nbody words\n")
+                .as_deref(),
+            Some("spaced: value")
+        );
+        assert_eq!(
+            parse_description("---\ndescription: |\n  first\n  second\n...\nbody\n").as_deref(),
+            Some("first second")
+        );
+        assert_eq!(
+            parse_description("---\ndescription: hello\n---\n"),
+            Some("hello".to_owned())
+        );
+        assert_eq!(
+            parse_description("# Heading\n\ndescription: body text\n"),
+            None
+        );
+        assert_eq!(parse_description("---\ndescription: 42\n---\nbody\n"), None);
+        assert_eq!(
+            parse_description("---\ndescription: [unclosed\n---\nbody\n"),
+            None
+        );
+        assert_eq!(parse_description("---\ndescription: never closed\n"), None);
+        assert_eq!(parse_description("---\ndescription: \"   \"\n---\n"), None);
     }
 
     #[test]

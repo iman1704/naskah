@@ -2,17 +2,21 @@
 //! startup errors to stderr.
 
 use std::io::{self, IsTerminal, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use clap::Parser;
 use crossterm::event::{self, Event, KeyEventKind};
 use naskah::app::{App, Effect, Msg};
+use naskah::browser::CodeExtensions;
 use naskah::error::Error;
-use naskah::reader::{ImageCapability, ImagePicker, ImageProtocol, detect_image_picker};
+use naskah::links::NoteIndex;
+use naskah::reader::{self, ImageCapability, ImagePicker, ImageProtocol};
+use naskah::search::Snapshot;
 use naskah::watch::{FolderWatcher, WatchMessage};
-use naskah::zellij_images::{self, DEFAULT_CELL};
+use naskah::zellij_images;
 use naskah::{browser, config, editor, history, svg, ui};
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
@@ -63,13 +67,10 @@ fn run() -> Result<(), Error> {
         .name("naskah-svg-fonts".to_owned())
         .spawn(svg::warm_fonts);
 
-    let mut watcher = match FolderWatcher::spawn(&app.root) {
-        Ok(watcher) => Some(watcher),
-        Err(error) => {
-            app.refresh_failed(error.to_string());
-            None
-        }
-    };
+    // Deferred past the first frame (see run_terminal): the watcher spawn
+    // registers the vault recursively, which costs real syscall time on big
+    // vaults but changes nothing the first paint shows.
+    let mut watcher = None;
 
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
@@ -78,22 +79,28 @@ fn run() -> Result<(), Error> {
             return Err(error.into());
         }
     };
-    let probe = detect_image_picker().ok();
-    let zellij = in_zellij();
-    app.image_picker = select_image_picker(probe.clone(), zellij);
-    app.zellij_painter = zellij;
-    app.zellij_cell = probe
-        .map(|picker| {
-            let size = picker.font_size();
-            (size.width, size.height)
-        })
-        .unwrap_or(DEFAULT_CELL);
+    // The stdio probe can block on terminals that never answer queries, so
+    // it runs on its own thread with a short timeout and lands via channel.
+    app.zellij_painter = in_zellij();
+    let (probe_tx, probe_rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("naskah-image-probe".to_owned())
+        .spawn(move || {
+            let _ = probe_tx.send(reader::detect_image_picker_fast());
+        });
+    // Fire queued background loads (index, metadata, folder scans).
+    let workers = BackgroundWorkers::spawn();
+    for effect in app.take_pending_effects() {
+        workers.start(effect);
+    }
     let result = run_terminal(
         &mut terminal,
         &mut app,
         &mut watcher,
         editor_command.as_deref(),
         &link_opener,
+        &workers,
+        probe_rx,
     );
     ratatui::try_restore()?;
     result
@@ -139,21 +146,143 @@ fn ensure_terminal() -> Result<(), Error> {
     }
 }
 
+/// Background filesystem work for effects that must not block the event
+/// loop, served by one worker thread so slow disk I/O never freezes input.
+/// Results return on `receiver` and are applied as `Msg`s next loop pass.
+struct BackgroundWorkers {
+    sender: Sender<Effect>,
+    search_sender: Sender<(PathBuf, CodeExtensions, u64)>,
+    receiver: Receiver<Msg>,
+}
+
+impl BackgroundWorkers {
+    fn spawn() -> Self {
+        let (job_tx, job_rx) = channel::<Effect>();
+        let (search_tx, search_rx) = channel::<(PathBuf, CodeExtensions, u64)>();
+        let (done_tx, done_rx) = channel::<Msg>();
+        let worker_done = done_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("naskah-background".to_owned())
+            .spawn(move || background_loop(job_rx, worker_done));
+        // Search opens immediately, so its body scan must not queue behind the
+        // startup index build on the shared worker.
+        let _ = std::thread::Builder::new()
+            .name("naskah-search".to_owned())
+            .spawn(move || search_loop(search_rx, done_tx));
+        Self {
+            sender: job_tx,
+            search_sender: search_tx,
+            receiver: done_rx,
+        }
+    }
+
+    fn start(&self, effect: Effect) {
+        match effect {
+            Effect::BuildSearch {
+                root,
+                code,
+                request_id,
+            } => {
+                let _ = self.search_sender.send((root, code, request_id));
+            }
+            Effect::BuildIndex { .. }
+            | Effect::LoadNoteMeta { .. }
+            | Effect::ScanFolders { .. } => {
+                let _ = self.sender.send(effect);
+            }
+            _ => {}
+        }
+    }
+
+    /// Drain finished jobs without blocking.
+    fn drain(&self) -> Vec<Msg> {
+        let mut done = Vec::new();
+        while let Ok(msg) = self.receiver.try_recv() {
+            done.push(msg);
+        }
+        done
+    }
+}
+
+fn search_loop(jobs: Receiver<(PathBuf, CodeExtensions, u64)>, done: Sender<Msg>) {
+    while let Ok(job) = jobs.recv() {
+        // Collapse rapid open/close requests to the latest one; its result is
+        // the only one a currently open view can accept.
+        let mut latest = job;
+        while let Ok(next) = jobs.try_recv() {
+            latest = next;
+        }
+        let (root, code, request_id) = latest;
+        if done
+            .send(Msg::SearchLoaded {
+                snapshot: Snapshot::scan_with(&root, &code),
+                request_id,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn background_loop(jobs: Receiver<Effect>, done: Sender<Msg>) {
+    while let Ok(effect) = jobs.recv() {
+        let msg = match effect {
+            Effect::BuildIndex { root, wikilinks } => Msg::IndexLoaded {
+                index: NoteIndex::scan(&root, wikilinks),
+                wikilinks,
+            },
+            Effect::LoadNoteMeta { paths } => {
+                let loaded = paths
+                    .into_iter()
+                    .map(|path| {
+                        let meta = std::fs::read_to_string(&path)
+                            .ok()
+                            .map(|text| naskah::note_meta::parse(&text));
+                        (path, meta)
+                    })
+                    .collect();
+                Msg::NoteMetaLoaded(loaded)
+            }
+            Effect::ScanFolders { dir, folders } => {
+                let scans = folders
+                    .into_iter()
+                    .map(|folder| (folder.clone(), browser::folder_scan(&folder)))
+                    .collect();
+                Msg::FolderScansLoaded { dir, scans }
+            }
+            _ => continue,
+        };
+        if done.send(msg).is_err() {
+            return;
+        }
+    }
+}
+
 fn run_terminal(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     watcher: &mut Option<FolderWatcher>,
     editor_command: Option<&str>,
     link_opener: &str,
+    workers: &BackgroundWorkers,
+    probe_rx: Receiver<ImagePicker>,
 ) -> Result<(), Error> {
     terminal.hide_cursor()?;
     let size = terminal.size()?;
     app.resize(size.width, size.height);
+    // The resize queued visible-note/folder loads; start them right away.
+    for effect in app.take_pending_effects() {
+        workers.start(effect);
+    }
     let mut watch_attempted = app.root.clone();
     // Redraw only after something changed. Re-sending Kitty image placements
     // on every poll wakes the terminal compositor for no visible change, which
     // feels laggy on image-heavy notes.
     let mut needs_redraw = true;
+    // Deferred watcher spawn and image probe land just after the first frame.
+    let mut watcher_spawn_pending = true;
+    let mut picker_pending = true;
 
     while !app.should_quit {
         // Drain every image that arrived together, then refresh and redraw
@@ -166,6 +295,54 @@ fn run_terminal(
             terminal.draw(|frame| ui::draw(frame, app))?;
             needs_redraw = false;
             paint_zellij_images(app)?;
+        }
+        // First frame is on screen: spawn the watcher now. It is the only
+        // caller that can fail fatally at startup, and surfacing its error
+        // through the message row matches the retry path in `rewatch`.
+        if watcher_spawn_pending {
+            watcher_spawn_pending = false;
+            match FolderWatcher::spawn(&app.root) {
+                Ok(active) => *watcher = Some(active),
+                Err(error) => {
+                    app.refresh_failed(error.to_string());
+                    needs_redraw = true;
+                }
+            }
+        }
+        // Install the image picker as soon as the probe answers; a reader
+        // opened in the meantime re-renders with the real protocol.
+        if picker_pending {
+            match probe_rx.try_recv() {
+                Ok(probed) => {
+                    picker_pending = false;
+                    let selected = select_image_picker(Some(probed.clone()), app.zellij_painter);
+                    let size = probed.font_size();
+                    if (size.width, size.height) != (0, 0) {
+                        app.zellij_cell = (size.width, size.height);
+                    }
+                    if app.set_image_picker(selected) {
+                        needs_redraw = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    picker_pending = false;
+                    app.picker_ready = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Background filesystem results land as messages; apply them before
+        // polling input so a finished index never lags a keypress behind.
+        let background_msgs = workers.drain();
+        if !background_msgs.is_empty() {
+            let mut effects = Vec::new();
+            for msg in background_msgs {
+                effects.extend(app.update(msg));
+            }
+            for effect in effects {
+                workers.start(effect);
+            }
+            needs_redraw = true;
         }
         let had_reader = app.reader.is_some();
 
@@ -189,7 +366,7 @@ fn run_terminal(
         if has_reports || !effects.is_empty() {
             needs_redraw = true;
         }
-        apply_effects(app, effects, editor_command, link_opener, terminal)?;
+        apply_effects(app, effects, editor_command, link_opener, terminal, workers)?;
 
         let timeout = if app.images.has_pending() {
             IMAGE_POLL_TIMEOUT
@@ -201,10 +378,13 @@ fn run_terminal(
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let effects = app.update(Msg::Key(key));
                     needs_redraw = true;
-                    apply_effects(app, effects, editor_command, link_opener, terminal)?;
+                    apply_effects(app, effects, editor_command, link_opener, terminal, workers)?;
                 }
                 Event::Resize(width, height) => {
-                    app.update(Msg::Resize { width, height });
+                    let effects = app.update(Msg::Resize { width, height });
+                    for effect in effects {
+                        workers.start(effect);
+                    }
                     needs_redraw = true;
                 }
                 _ => {}
@@ -266,11 +446,17 @@ fn apply_effects(
     editor_command: Option<&str>,
     link_opener: &str,
     terminal: &mut ratatui::DefaultTerminal,
+    workers: &BackgroundWorkers,
 ) -> Result<(), Error> {
-    for effect in effects {
+    // Worklist: handling one effect can emit more (a freshly loaded listing
+    // queues its visible metadata and folder scans), so drain until empty.
+    // Directory reads stay on this thread: one shallow `read_dir` of a single
+    // folder is fast and keeps navigation ordering simple.
+    let mut pending: Vec<Effect> = effects;
+    while let Some(effect) = pending.pop() {
         match effect {
             Effect::LoadDirectory { path, reselect } => {
-                let message = match browser::list(&path) {
+                let message = match browser::list_with(&path, &app.code_extensions) {
                     Ok(entries) => Msg::DirectoryLoaded {
                         path,
                         entries,
@@ -278,19 +464,19 @@ fn apply_effects(
                     },
                     Err(error) => Msg::DirectoryLoadFailed { error },
                 };
-                let _ = app.update(message);
+                pending.extend(app.update(message));
             }
             Effect::RefreshDirectory { dir } => {
-                let message = match browser::list(&dir) {
+                let message = match browser::list_with(&dir, &app.code_extensions) {
                     Ok(entries) => Msg::RefreshLoaded { dir, entries },
                     Err(error) => Msg::RefreshFailed {
                         error: error.to_string(),
                     },
                 };
-                let _ = app.update(message);
+                pending.extend(app.update(message));
             }
             Effect::OpenEditor { path } => {
-                open_editor(app, editor_command, terminal, &path)?;
+                open_editor(app, editor_command, terminal, &path, workers)?;
             }
             Effect::OpenExternal { url } => {
                 open_external_link(app, link_opener, &url);
@@ -309,7 +495,13 @@ fn apply_effects(
                         error: error.to_string(),
                     },
                 };
-                let _ = app.update(message);
+                pending.extend(app.update(message));
+            }
+            effect @ (Effect::BuildIndex { .. }
+            | Effect::BuildSearch { .. }
+            | Effect::LoadNoteMeta { .. }
+            | Effect::ScanFolders { .. }) => {
+                workers.start(effect);
             }
         }
     }
@@ -347,6 +539,7 @@ fn open_editor(
     editor_command: Option<&str>,
     terminal: &mut ratatui::DefaultTerminal,
     path: &Path,
+    workers: &BackgroundWorkers,
 ) -> Result<(), Error> {
     ratatui::restore();
     let result = editor::run(editor_command, path);
@@ -357,8 +550,10 @@ fn open_editor(
         app.error = Some(error.to_string());
     }
     let dir = app.notes_dir.clone();
-    if let Ok(entries) = browser::list(&dir) {
-        let _ = app.update(Msg::RefreshLoaded { dir, entries });
+    if let Ok(entries) = browser::list_with(&dir, &app.code_extensions) {
+        for effect in app.update(Msg::RefreshLoaded { dir, entries }) {
+            workers.start(effect);
+        }
     }
     app.apply_editor_exit(path);
     Ok(())

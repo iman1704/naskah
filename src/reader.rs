@@ -40,6 +40,24 @@ pub use pulldown_cmark_mdcat::ratatui::{
     ImageCapability, ImagePicker, ImageProtocol, detect_image_picker,
 };
 
+/// Probe stdio for image support with a short timeout, falling back to
+/// halfblocks so startup never waits the library-default 2 s on terminals
+/// that do not answer. Runs terminal queries — call off the critical path.
+pub fn detect_image_picker_fast() -> ImagePicker {
+    use ratatui_image::picker::Picker;
+    use ratatui_image::picker::cap_parser::QueryStdioOptions;
+    use std::time::Duration;
+
+    let options = QueryStdioOptions {
+        timeout: Duration::from_millis(150),
+        ..QueryStdioOptions::default()
+    };
+    match Picker::from_query_stdio_with_options(options) {
+        Ok(picker) => picker,
+        Err(_) => ImagePicker::halfblocks(),
+    }
+}
+
 /// Widest reading column, in terminal cells.
 pub const MAX_WIDTH: u16 = 100;
 

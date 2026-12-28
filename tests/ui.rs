@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use naskah::app::{App, Msg};
+use naskah::app::{App, Effect, Msg};
 use naskah::browser::Entry;
 use naskah::ui;
 use ratatui::Terminal;
@@ -47,7 +47,23 @@ fn render_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
 }
 
 fn render_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
-    app.update(Msg::Resize { width, height });
+    let effects = app.update(Msg::Resize { width, height });
+    // Visible-note metadata loads in the background now; deliver it inline
+    // like the event-loop worker would, so renders see the same state.
+    for effect in &effects {
+        if let Effect::LoadNoteMeta { paths } = effect {
+            let loaded = paths
+                .iter()
+                .map(|path| {
+                    let meta = std::fs::read_to_string(path)
+                        .ok()
+                        .map(|text| naskah::note_meta::parse(&text));
+                    (path.clone(), meta)
+                })
+                .collect::<Vec<_>>();
+            app.update(Msg::NoteMetaLoaded(loaded));
+        }
+    }
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     terminal
@@ -275,7 +291,13 @@ fn reader_app(markdown: &str) -> (tempfile::TempDir, App) {
         preview: None,
         children: None,
     };
-    let app = App::new(temp.path().to_path_buf(), vec![entry]);
+    let mut app = App::new(temp.path().to_path_buf(), vec![entry]);
+    // The link index builds in the background now; seed it so pending-link
+    // previews resolve like they would after the event loop delivers it.
+    app.update(Msg::IndexLoaded {
+        index: naskah::links::NoteIndex::scan(temp.path(), true),
+        wikilinks: true,
+    });
     (temp, app)
 }
 
@@ -443,7 +465,15 @@ fn app_with_description_and_preview() -> (tempfile::TempDir, App) {
         "---\ndescription: A short guide to the repo\n---\n\n# Body\n",
     )
     .expect("write note");
-    let entries = naskah::browser::list(temp.path()).expect("list notes");
+    let mut entries = naskah::browser::list(temp.path()).expect("list notes");
+    // Folder previews/children now arrive via background folder scans.
+    for entry in &mut entries {
+        if entry.is_dir {
+            let scan = naskah::browser::folder_scan(&entry.path);
+            entry.preview = scan.preview;
+            entry.children = Some(scan.children);
+        }
+    }
     let app = App::new(temp.path().to_path_buf(), entries);
     (temp, app)
 }
@@ -637,7 +667,14 @@ fn footer_shows_folder_context_with_direct_child_counts_and_hint() {
     let solo = temp.path().join("solo");
     fs::create_dir(&solo).expect("create solo");
     fs::write(solo.join("only.md"), "# only\n").expect("write only");
-    let entries = naskah::browser::list(temp.path()).expect("list notes");
+    let mut entries = naskah::browser::list(temp.path()).expect("list notes");
+    for entry in &mut entries {
+        if entry.is_dir {
+            let scan = naskah::browser::folder_scan(&entry.path);
+            entry.preview = scan.preview;
+            entry.children = Some(scan.children);
+        }
+    }
     let mut app = App::new(temp.path().to_path_buf(), entries);
 
     let lines = render_lines(&mut app, 80, 24);
@@ -1080,6 +1117,10 @@ fn reader_ambiguous_chooser_renders_candidates_overlay() {
     fs::write(temp.path().join("b/Shared.md"), "# Shared B\n").expect("write");
     let entries = naskah::browser::list(temp.path()).expect("list");
     let mut app = App::new(temp.path().to_path_buf(), entries);
+    app.update(Msg::IndexLoaded {
+        index: naskah::links::NoteIndex::scan(temp.path(), true),
+        wikilinks: true,
+    });
     app.update(Msg::Resize {
         width: 80,
         height: 24,

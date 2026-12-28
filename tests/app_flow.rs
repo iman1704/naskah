@@ -307,7 +307,12 @@ fn opening_a_note_shows_the_reader_and_back_keys_return_to_the_browser() {
 
     let effects = press(&mut app, KeyCode::Enter);
 
-    assert!(effects.is_empty());
+    // Opening a note needs no foreground work, but the one-time background
+    // index build may be in flight as part of the same update.
+    assert!(effects.iter().all(|effect| matches!(
+        effect,
+        Effect::BuildIndex { .. } | Effect::LoadNoteMeta { .. } | Effect::ScanFolders { .. }
+    )));
     let reader = app.reader.as_ref().expect("reader opened");
     assert_eq!(reader.path(), app.entries[0].path);
 
@@ -858,6 +863,25 @@ fn write_meta_note(path: &std::path::Path, description: &str) {
     .expect("write note");
 }
 
+/// Run the background metadata load the app queued, the way the event loop
+/// would: read each requested note and deliver `NoteMetaLoaded`.
+fn deliver_note_meta(app: &mut App, effects: &[Effect]) {
+    for effect in effects {
+        if let Effect::LoadNoteMeta { paths } = effect {
+            let loaded = paths
+                .iter()
+                .map(|path| {
+                    let meta = fs::read_to_string(path)
+                        .ok()
+                        .map(|text| naskah::note_meta::parse(&text));
+                    (path.clone(), meta)
+                })
+                .collect::<Vec<_>>();
+            app.update(Msg::NoteMetaLoaded(loaded));
+        }
+    }
+}
+
 #[test]
 fn note_metadata_loads_only_for_notes_visible_in_the_viewport() {
     let temp = tempfile::tempdir().expect("scratch directory");
@@ -869,25 +893,40 @@ fn note_metadata_loads_only_for_notes_visible_in_the_viewport() {
     }
     let entries = naskah::browser::list(temp.path()).expect("list notes");
     let mut app = App::new(temp.path().to_path_buf(), entries);
-    app.update(Msg::Resize {
+    let effects = app.update(Msg::Resize {
         width: 80,
         height: 8,
     });
     let path = |index: usize| temp.path().join(format!("note-{index}.md"));
 
+    // Visible notes are queued for background loading, not read inline.
+    match effects.iter().find_map(|effect| match effect {
+        Effect::LoadNoteMeta { paths } => Some(paths),
+        _ => None,
+    }) {
+        Some(paths) => {
+            assert!(paths.contains(&path(0)));
+            assert!(paths.contains(&path(1)));
+            assert!(!paths.contains(&path(2)), "only the viewport is queued");
+        }
+        None => panic!("expected a LoadNoteMeta effect for the viewport"),
+    }
+    deliver_note_meta(&mut app, &effects);
     assert!(app.note_meta.cached(&path(0)).is_some());
     assert!(app.note_meta.cached(&path(1)).is_some());
     assert!(app.note_meta.cached(&path(2)).is_none());
 
-    press(&mut app, KeyCode::Char('G'));
+    let effects = press(&mut app, KeyCode::Char('G'));
+    deliver_note_meta(&mut app, &effects);
     assert!(app.note_meta.cached(&path(5)).is_some());
     assert!(app.note_meta.cached(&path(3)).is_some());
     assert!(app.note_meta.cached(&path(2)).is_none());
 
-    app.update(Msg::Resize {
+    let effects = app.update(Msg::Resize {
         width: 80,
         height: 24,
     });
+    deliver_note_meta(&mut app, &effects);
     assert!(app.note_meta.cached(&path(2)).is_some());
 }
 
@@ -900,10 +939,11 @@ fn note_metadata_reloads_after_changes_and_prunes_removed_paths() {
     write_meta_note(&other, "Other");
     let entries = naskah::browser::list(temp.path()).expect("list notes");
     let mut app = App::new(temp.path().to_path_buf(), entries);
-    app.update(Msg::Resize {
+    let effects = app.update(Msg::Resize {
         width: 80,
         height: 24,
     });
+    deliver_note_meta(&mut app, &effects);
     assert_eq!(
         app.note_meta
             .cached(&readme)
@@ -915,10 +955,13 @@ fn note_metadata_reloads_after_changes_and_prunes_removed_paths() {
     write_meta_note(&readme, "After change");
     fs::remove_file(&other).expect("remove other");
     let entries = naskah::browser::list(temp.path()).expect("list notes again");
-    app.update(Msg::RefreshLoaded {
+    let effects = app.update(Msg::RefreshLoaded {
         dir: temp.path().to_path_buf(),
         entries,
     });
+    // The edited note was invalidated and its fresh metadata queued; the
+    // removed note's entry is pruned (and its cache entry dropped) on delivery.
+    deliver_note_meta(&mut app, &effects);
 
     assert_eq!(
         app.note_meta

@@ -25,18 +25,41 @@ impl App {
         self.commit_visual();
         if same_listing(&self.entries, &entries) {
             for (current, fresh) in self.entries.iter_mut().zip(entries) {
+                if current.modified != fresh.modified && current.is_note() {
+                    // The note changed on disk: its cached metadata is stale.
+                    // Drop it so the visible-note reload below re-reads it
+                    // (the stamp check that used to catch this lived in the
+                    // synchronous reader).
+                    self.note_meta.invalidate(&current.path);
+                }
                 current.modified = fresh.modified;
-                current.preview = fresh.preview;
-                current.children = fresh.children;
+                // Shallow listings carry no preview/children yet; keep the
+                // previously scanned values instead of blanking them.
+                if fresh.preview.is_some() {
+                    current.preview = fresh.preview;
+                }
+                if fresh.children.is_some() {
+                    current.children = fresh.children;
+                }
             }
             self.watcher_error = None;
-            self.load_visible_note_meta();
+            self.queue_visible_meta_and_scans();
             return;
         }
         let cursor_path = self
             .entries
             .get(self.cursor)
             .map(|entry| entry.path.clone());
+        // A structural refresh can still carry edited notes: drop cached
+        // metadata whose on-disk stamp moved, then prune vanished paths.
+        for fresh in &entries {
+            if fresh.is_note()
+                && let Some(previous) = self.entries.iter().find(|e| e.path == fresh.path)
+                && previous.modified != fresh.modified
+            {
+                self.note_meta.invalidate(&fresh.path);
+            }
+        }
         self.entries = entries;
         self.prune_note_meta();
         self.cursor = cursor_path
@@ -135,7 +158,20 @@ impl App {
     /// reconciled by the listing refresh.
     pub fn refresh_changed_entries(&mut self, paths: &[PathBuf]) {
         let mut touched = false;
+        let mut folder_touched = false;
         for path in paths {
+            // A nested change can move an ancestor folder's preview (its
+            // newest note may have changed) and its child counts, so clear
+            // those entries; the scan below repopulates them off-thread.
+            if let Some(folder) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.is_dir && path.starts_with(&entry.path))
+            {
+                folder.preview = None;
+                folder.children = None;
+                folder_touched = true;
+            }
             if path.parent() != Some(self.notes_dir.as_path()) {
                 continue;
             }
@@ -149,11 +185,19 @@ impl App {
             if let Ok(metadata) = std::fs::metadata(path) {
                 self.entries[index].modified = metadata.modified().ok();
             }
-            self.note_meta.invalidate(path);
+            if self.entries[index].is_note() {
+                self.note_meta.invalidate(path);
+            }
             touched = true;
         }
-        if touched {
-            self.load_visible_note_meta();
+        if touched || folder_touched {
+            // The token may still name this directory with an earlier batch
+            // in flight; a cleared folder must be rescanned against the
+            // fresh listing, so allow a new token.
+            if folder_touched {
+                self.pending_scan_dir = None;
+            }
+            self.queue_visible_meta_and_scans();
         }
     }
 }
@@ -375,6 +419,11 @@ mod tests {
         std::fs::write(root.join("target.md"), "# Old Title\n").expect("write");
         std::fs::write(root.join("other.md"), "[one](a.md)\n").expect("write");
         let mut app = App::new(root.to_path_buf(), Vec::new());
+        // The link index builds in the background now; simulate its arrival.
+        app.update(crate::app::Msg::IndexLoaded {
+            index: crate::links::NoteIndex::scan(root, true),
+            wikilinks: true,
+        });
         assert!(matches!(
             app.index
                 .resolve(Path::new("index.md"), 0)
@@ -411,6 +460,13 @@ mod tests {
         let entries = crate::browser::list(root).expect("list");
         let mut app = App::new(root.to_path_buf(), entries);
         app.resize(80, 24);
+        // Metadata for visible notes loads in the background now; simulate
+        // the worker's read and deliver it like the event loop would.
+        let first_text = std::fs::read_to_string(&path).expect("read note");
+        app.update(crate::app::Msg::NoteMetaLoaded(vec![(
+            path.clone(),
+            Some(crate::note_meta::parse(&first_text)),
+        )]));
         assert_eq!(
             app.note_meta
                 .cached(&path)
@@ -435,10 +491,21 @@ mod tests {
             file.set_modified(before + std::time::Duration::from_secs(2))
                 .expect("set mtime");
         }
-        app.update(crate::app::Msg::VaultChanged {
+        let effects = app.update(crate::app::Msg::VaultChanged {
             paths: vec![path.clone()],
             rescan: false,
         });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, crate::app::Effect::LoadNoteMeta { paths } if paths.contains(&path))),
+            "the changed note's metadata is re-queued for background loading"
+        );
+        let second_text = std::fs::read_to_string(&path).expect("read note");
+        app.update(crate::app::Msg::NoteMetaLoaded(vec![(
+            path.clone(),
+            Some(crate::note_meta::parse(&second_text)),
+        )]));
 
         assert_eq!(
             app.note_meta

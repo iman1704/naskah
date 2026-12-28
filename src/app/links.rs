@@ -47,15 +47,38 @@ pub struct LinkChooserView {
 }
 
 impl App {
-    /// Change the wikilink setting and rebuild the index.
+    /// Change the wikilink setting; the index is rescanned in the
+    /// background (see `Effect::BuildIndex`) and link actions wait for it.
     pub fn set_wikilinks(&mut self, wikilinks: bool) {
+        if self.wikilinks == wikilinks {
+            return;
+        }
         self.wikilinks = wikilinks;
-        self.rebuild_index();
+        self.index_ready = false;
+        self.index_pending = false;
+        self.request_index();
     }
 
     /// Rescan the vault root into the in-memory link index.
     pub fn rebuild_index(&mut self) {
         self.index = NoteIndex::scan(&self.root, self.wikilinks);
+        self.index_ready = true;
+        self.index_pending = false;
+    }
+
+    /// Extract `path` into the index on demand so link actions against it
+    /// are trustworthy. No-ops when the index is ready or the note is
+    /// already indexed.
+    pub(super) fn ensure_indexed(&mut self, path: &Path) {
+        if self.index_ready {
+            return;
+        }
+        if let Ok(relative) = path.strip_prefix(&self.root)
+            && self.index.note(relative).is_some()
+        {
+            return;
+        }
+        self.index.reindex_file(path);
     }
 
     /// Build the reader link help text and chooser overlay for this frame.
@@ -116,6 +139,9 @@ impl App {
         if number == 0 {
             return format!("{number} → no link · Enter follow · Esc cancel");
         }
+        if !self.index_ready {
+            return format!("{number} → indexing… · Enter follow · Esc cancel");
+        }
         let Some(resolution) = self.index.resolve(reader.path(), number - 1) else {
             return format!("{number} → no link · Enter follow · Esc cancel");
         };
@@ -174,6 +200,10 @@ impl App {
             return Vec::new();
         }
         let ordinal = number - 1;
+        if !self.index_ready {
+            self.link_notice = Some("index still loading".to_string());
+            return Vec::new();
+        }
         let Some(action) = self.index.follow(reader.path(), ordinal) else {
             self.link_notice = Some(format!("no link {number}"));
             return Vec::new();
@@ -360,6 +390,10 @@ impl App {
                 else {
                     return effects;
                 };
+                if !self.index_ready {
+                    self.link_notice = Some("index still loading".to_string());
+                    return effects;
+                }
                 match self.index.create_from_unresolved(&source, pending.ordinal) {
                     Ok(created) => {
                         self.open_link_target(&created, None, None);
