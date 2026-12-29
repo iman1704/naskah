@@ -16,9 +16,9 @@ Loads and caches reader images in the background so opening a note never blocks 
 - SVG rasterization: the worker reads through `crate::svg::SvgAwareResources`, so SVG bytes are stored as PNG and every later read reuses the converted image.
 - In-flight dedupe: a URL is queued at most once until its fetch finishes, whether the duplicate request comes from opening the note twice or from repeated prefetches.
 - A worker thread that reads files and downloads remote images with one reused `ureq::Agent`, the existing size caps, and the timeout, then reports each successful URL over `mpsc`.
-- Cache-first drawing via `ResourceUrlHandler`: cached images return their bytes immediately and everything else returns `io::ErrorKind::WouldBlock`. Drawing never reads a file or the network.
+- Cache-first drawing via `ResourceUrlHandler`: cached images return their bytes immediately and everything else returns `io::ErrorKind::WouldBlock`. Drawing never reads a file or the network. The cache stores each payload behind an `Arc<MimeData>`; a hit bumps the entry's last-used tick and clones only the `Arc` while holding the mutex, then clones the owned `MimeData` mdcat's API requires after the lock is released, so the byte copy does not block prefetches, inserts, or evictions.
 - Batched completions: `drain_completions` returns every URL that loaded since the last call so the caller can refresh and redraw once per batch. Failed loads do not request a redraw.
-- Collecting image assets in document order from note markdown (skipping frontmatter and code blocks) and resolving relative targets against the note's base URL.
+- Collecting image assets in document order from note markdown (skipping frontmatter and code blocks) and resolving relative targets against the note's base URL. `collect_image_targets` dedupes resolved URLs through a `HashSet` while preserving first-occurrence document order.
 
 ## What it does not handle
 
@@ -67,7 +67,7 @@ pub fn collect_image_targets(source: &str, base_url: Option<&Url>) -> Vec<Url>;
 - `has_pending` is true while any queued load is unfinished. The event loop shortens its poll timeout while it is true.
 - `drain_completions` returns all URLs that loaded since the last call, in completion order.
 - `read_resource` is cache-only: cached bytes or `WouldBlock`. Unsupported schemes report `Unsupported`.
-- `collect_image_targets` returns deduplicated resolved URLs and skips images inside code blocks.
+- `collect_image_targets` returns deduplicated resolved URLs in first-occurrence document order and skips images inside code blocks.
 
 ## Example
 

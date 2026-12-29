@@ -365,6 +365,84 @@ fn scrolled_reader_shows_the_end_of_the_note() {
 }
 
 #[test]
+fn reader_body_draws_only_the_visible_slice_at_top_middle_and_bottom() {
+    let markdown = (0..30)
+        .map(|index| format!("Row {index:02}  "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (_temp, mut app) = reader_app(&markdown);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 12,
+    });
+    press(&mut app, KeyCode::Enter);
+
+    let body = |app: &mut App| {
+        render_lines(app, 80, 12)[1..11]
+            .iter()
+            .map(|line| line.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    app.reader.as_mut().expect("reader").scroll_to(0);
+    let top = body(&mut app);
+    assert_eq!(top.first().map(String::as_str), Some("Row 00"));
+    assert_eq!(top.last().map(String::as_str), Some("Row 09"));
+
+    app.reader.as_mut().expect("reader").scroll_to(10);
+    let middle = body(&mut app);
+    assert_eq!(middle.first().map(String::as_str), Some("Row 10"));
+    assert_eq!(middle.last().map(String::as_str), Some("Row 19"));
+
+    app.reader.as_mut().expect("reader").scroll_to(usize::MAX);
+    let expected: Vec<String> = {
+        let reader = app.reader.as_ref().expect("reader");
+        reader.content().lines[reader.scroll()..]
+            .iter()
+            .take(10)
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let bottom = body(&mut app);
+    assert_eq!(bottom, expected);
+    assert!(bottom.iter().any(|line| line == "Row 29"));
+    assert!(bottom.iter().all(|line| line != "Row 19"));
+}
+
+#[test]
+fn short_and_empty_reader_documents_draw_no_stale_lines() {
+    let (_temp, mut app) = reader_app("# Title\n\nShort body.\n");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 12,
+    });
+    press(&mut app, KeyCode::Enter);
+    app.reader.as_mut().expect("reader").scroll_to(usize::MAX);
+
+    let text = render(&mut app, 80, 12);
+    assert!(text.contains("Title"));
+    assert!(text.contains("Short body."));
+
+    let (_temp, mut app) = reader_app("");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 12,
+    });
+    press(&mut app, KeyCode::Enter);
+
+    let text = render(&mut app, 80, 12);
+    assert!(text.contains("scroll"));
+    assert!(text.contains("100%"));
+}
+
+#[test]
 fn narrow_reader_renders_without_panicking() {
     let (_temp, mut app) = reader_app("# Title\n\nA short note.\n");
     app.update(Msg::Resize {

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
@@ -153,11 +153,24 @@ fn draw_content(frame: &mut Frame, reader: &mut Reader, area: Rect) {
         return;
     }
 
-    let scroll = u16::try_from(reader.scroll()).unwrap_or(u16::MAX);
-    frame.render_widget(
-        Paragraph::new(reader.content().clone()).scroll((scroll, 0)),
-        area,
-    );
+    let visible = visible_content(reader.content(), reader.scroll(), area.height);
+    frame.render_widget(Paragraph::new(visible), area);
+}
+
+/// Clone only the lines that fit the viewport, keeping the text-level style
+/// and alignment so rendering matches the full text at the same scroll offset.
+fn visible_content(content: &Text<'static>, scroll: usize, height: u16) -> Text<'static> {
+    Text {
+        alignment: content.alignment,
+        style: content.style,
+        lines: content
+            .lines
+            .iter()
+            .skip(scroll)
+            .take(usize::from(height))
+            .cloned()
+            .collect(),
+    }
 }
 
 fn draw_help(
@@ -246,4 +259,35 @@ fn draw_chooser(
     frame.render_widget(Clear, popup);
     frame.buffer_mut().set_style(popup, theme.base());
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::{Color, Modifier, Style};
+
+    #[test]
+    fn visible_content_slices_lines_and_keeps_text_style_and_alignment() {
+        let style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+        let content = Text {
+            alignment: Some(Alignment::Center),
+            style,
+            lines: (0..5).map(|n| Line::from(format!("line {n}"))).collect(),
+        };
+
+        let visible = visible_content(&content, 1, 2);
+
+        assert_eq!(visible.alignment, Some(Alignment::Center));
+        assert_eq!(visible.style, style);
+        assert_eq!(visible.lines, content.lines[1..3]);
+    }
+
+    #[test]
+    fn visible_content_clamps_past_the_end_and_handles_empty_text() {
+        let content = Text::from(vec![Line::from("only line")]);
+
+        assert_eq!(visible_content(&content, 0, 3).lines.len(), 1);
+        assert!(visible_content(&content, 5, 3).lines.is_empty());
+        assert!(visible_content(&Text::default(), 0, 3).lines.is_empty());
+    }
 }

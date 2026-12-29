@@ -69,7 +69,9 @@ struct State {
 
 #[derive(Debug)]
 struct CachedImage {
-    data: MimeData,
+    /// Shared payload so a cache hit only bumps the refcount while the state
+    /// lock is held; the owned copy mdcat requires is cloned after unlocking.
+    data: Arc<MimeData>,
     /// Identity of a local file when it was read; `None` for remote images.
     stamp: Option<FileStamp>,
     /// Use counter of the last successful read.
@@ -226,9 +228,15 @@ impl ResourceUrlHandler for ImageStore {
         if !is_supported(url) {
             return Err(unsupported(url));
         }
-        let mut state = lock(&self.shared.state);
-        match state.touch(url) {
-            Some(data) => Ok(data),
+        // `touch` returns a shared handle and releases the lock before we
+        // clone the owned payload mdcat requires, so the byte copy does not
+        // block other cache users (prefetch, insert, eviction).
+        let shared = {
+            let mut state = lock(&self.shared.state);
+            state.touch(url)
+        };
+        match shared {
+            Some(data) => Ok((*data).clone()),
             None => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("image {url} is not loaded yet"),
@@ -238,13 +246,16 @@ impl ResourceUrlHandler for ImageStore {
 }
 
 impl State {
-    /// Update the access time of `url` and clone its payload.
-    fn touch(&mut self, url: &Url) -> Option<MimeData> {
+    /// Update the access time of `url` and return its shared payload.
+    ///
+    /// Only the `Arc` is cloned here; the caller clones the owned payload
+    /// after releasing the lock.
+    fn touch(&mut self, url: &Url) -> Option<Arc<MimeData>> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let cached = self.cache.get_mut(url)?;
         cached.last_used = tick;
-        Some(cached.data.clone())
+        Some(Arc::clone(&cached.data))
     }
 
     /// Remove a cached payload and keep the byte total in sync.
@@ -265,7 +276,7 @@ impl State {
         self.cache.insert(
             url,
             CachedImage {
-                data,
+                data: Arc::new(data),
                 stamp,
                 last_used,
             },
@@ -383,10 +394,11 @@ pub(crate) fn collect_assets(source: &str) -> Vec<ImageAsset> {
 /// Frontmatter is skipped and code blocks contribute nothing, matching what
 /// mdcat renders.
 pub fn collect_image_targets(source: &str, base_url: Option<&Url>) -> Vec<Url> {
+    let mut seen: HashSet<Url> = HashSet::new();
     let mut targets: Vec<Url> = Vec::new();
     for asset in collect_assets(source) {
         if let Some(url) = resolve_reference(base_url, &asset.target)
-            && !targets.contains(&url)
+            && seen.insert(url.clone())
         {
             targets.push(url);
         }
@@ -630,6 +642,72 @@ mod tests {
         let targets = collect_image_targets(source, Some(&base));
 
         assert_eq!(targets, [Url::parse("file:///notes/a.png").expect("url"),]);
+    }
+
+    #[test]
+    fn collect_image_targets_dedupes_keeping_first_occurrence_order() {
+        let base = Url::parse("file:///notes/").expect("base url");
+        // a appears first, then c, then b; the later a/c repeats must not
+        // move or duplicate the earlier positions.
+        let source = "![a](a.png)\n\n![c](c.png)\n\n![b](b.png)\n\n![a again](a.png)\n\n\
+                      ![c again](c.png)\n";
+
+        let targets = collect_image_targets(source, Some(&base));
+
+        assert_eq!(
+            targets,
+            [
+                Url::parse("file:///notes/a.png").expect("url"),
+                Url::parse("file:///notes/c.png").expect("url"),
+                Url::parse("file:///notes/b.png").expect("url"),
+            ]
+        );
+    }
+
+    #[test]
+    fn touch_updates_last_used_and_preserves_shared_payload() {
+        // `touch` hands back the cached `Arc` (so `read_resource` can clone
+        // the owned payload after unlocking) and bumps `last_used` without
+        // disturbing byte accounting.
+        let mut state = State::default();
+        let url = Url::parse("http://example.com/pic.png").expect("parse url");
+        let payload = MimeData {
+            mime_type: None,
+            data: vec![1, 2, 3],
+        };
+        state.insert(url.clone(), payload, None, CACHE_BUDGET);
+        let inserted_used = state.cache[&url].last_used;
+        let bytes_before = state.bytes;
+
+        let shared = state.touch(&url).expect("cached");
+        assert_eq!(shared.data, vec![1, 2, 3]);
+        assert!(state.cache[&url].last_used > inserted_used);
+        assert_eq!(state.bytes, bytes_before);
+
+        // A miss leaves the cache alone apart from the tick.
+        let missing = Url::parse("http://example.com/missing.png").expect("parse url");
+        assert!(state.touch(&missing).is_none());
+        assert_eq!(state.bytes, bytes_before);
+    }
+
+    #[test]
+    fn read_resource_cache_hits_return_owned_payloads() {
+        // Two hits on the same cached image must each return the full owned
+        // bytes, even though only the shared `Arc` is cloned under the lock.
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("pic.png");
+        write_png(&path, 20, 40);
+        let store = ImageStore::new();
+        let url = file_url(&path);
+        store.prefetch(&url);
+        wait_until_idle(&store);
+        let expected = std::fs::read(&path).expect("read png");
+
+        assert_eq!(store.read_resource(&url).expect("first hit").data, expected);
+        assert_eq!(
+            store.read_resource(&url).expect("second hit").data,
+            expected
+        );
     }
 
     #[test]
