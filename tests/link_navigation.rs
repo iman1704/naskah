@@ -552,3 +552,30 @@ fn reopening_from_the_browser_resets_both_history_stacks() {
     assert!(app.reader_history.is_empty());
     assert!(app.reader_forward_history.is_empty());
 }
+
+#[test]
+fn startup_wikilink_setting_queues_the_initial_index_build() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().to_path_buf();
+    // App::new defaults to wikilinks=true and the default config is also
+    // true, so the binary's startup call is a same-value set. It must still
+    // schedule the initial background build.
+    let mut app = App::new(root.clone(), Vec::new());
+    assert!(!app.index_pending);
+
+    app.set_wikilinks(true);
+
+    assert!(app.index_pending);
+    assert_eq!(
+        app.take_pending_effects(),
+        vec![Effect::BuildIndex {
+            root,
+            wikilinks: true,
+        }]
+    );
+
+    // A repeat same-value call while the build is pending queues nothing new.
+    app.set_wikilinks(true);
+    assert!(app.index_pending);
+    assert!(app.take_pending_effects().is_empty());
+}

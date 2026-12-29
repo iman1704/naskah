@@ -51,6 +51,7 @@ impl App {
     /// background (see `Effect::BuildIndex`) and link actions wait for it.
     pub fn set_wikilinks(&mut self, wikilinks: bool) {
         if self.wikilinks == wikilinks {
+            self.request_index();
             return;
         }
         self.wikilinks = wikilinks;
