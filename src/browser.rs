@@ -277,15 +277,17 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, BrowserError> {
 
 /// List the visible folders, markdown notes, and allowed code files in `dir`.
 ///
-/// Hidden names and entries whose metadata cannot be read (including dangling
-/// symlinks) are skipped. Markdown notes are always listed; non-markdown
-/// regular files are listed when `code` allows them. Order matches the
-/// rendered FOLDERS / FILES grouping: folders first, then notes, then code
-/// files grouped by case-insensitive extension with extensionless files last,
-/// so linear cursor movement follows the on-screen order. Names are sorted
-/// case-insensitively within each kind or extension group, with the exact
-/// name as a tie-breaker. With no visible code files, the rendered file
-/// section falls back to NOTES without changing this order.
+/// Dot entries (names starting with `.`) are listed like any other entry,
+/// except the exact name `.git`, which is never listed or descended into.
+/// Entries whose metadata cannot be read (including dangling symlinks) are
+/// skipped. Markdown notes are always listed; non-markdown regular files are
+/// listed when `code` allows them. Order matches the rendered FOLDERS / FILES
+/// grouping: folders first, then notes, then code files grouped by
+/// case-insensitive extension with extensionless files last, so linear cursor
+/// movement follows the on-screen order. Names are sorted case-insensitively
+/// within each kind or extension group, with the exact name as a tie-breaker.
+/// With no visible code files, the rendered file section falls back to NOTES
+/// without changing this order.
 pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, BrowserError> {
     list_filtered(dir, dir, code, false)
 }
@@ -294,7 +296,8 @@ pub fn list_with(dir: &Path, code: &CodeExtensions) -> Result<Vec<Entry>, Browse
 /// when `respect_gitignore` is enabled.
 ///
 /// `dir` is normally `root` or one of its descendants. The chain includes
-/// `.gitignore` files from `root` down to `dir`.
+/// `.gitignore` files from `root` down to `dir`. Dot entries are listed like
+/// any other entry except the exact name `.git`; see [`list_with`].
 pub fn list_filtered(
     root: &Path,
     dir: &Path,
@@ -316,7 +319,7 @@ pub fn list_filtered(
 
         let name = item.file_name();
         let display = name.to_string_lossy();
-        if display.starts_with('.') {
+        if is_skipped(&name) {
             continue;
         }
 
@@ -424,7 +427,7 @@ fn scan_folder(
 
     for item in read_dir.flatten() {
         let name = item.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        if is_skipped(&name) {
             continue;
         }
         let path = item.path();
@@ -518,6 +521,14 @@ fn is_markdown(name: &OsStr) -> bool {
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+/// Whether a directory entry is excluded from listings and folder scans.
+///
+/// Only the exact name `.git` is skipped. Other dot entries (`.gitignore`,
+/// `.github`, `.git.md`, `.hidden`, …) are treated like regular entries.
+fn is_skipped(name: &OsStr) -> bool {
+    name == OsStr::new(".git")
 }
 
 #[cfg(test)]

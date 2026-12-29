@@ -12,6 +12,8 @@ fn lists_folders_first_then_markdown_notes() {
     fs::create_dir(dir.join("Alpha")).expect("create Alpha");
     fs::create_dir(dir.join("folder.md")).expect("create folder.md");
     fs::create_dir(dir.join(".hidden")).expect("create hidden dir");
+    fs::create_dir(dir.join(".git")).expect("create .git dir");
+    fs::write(dir.join(".git/x.md"), "git").expect("write git note");
     fs::write(dir.join("note.md"), "note").expect("write note");
     fs::write(dir.join("UPPER.MD"), "note").expect("write UPPER");
     fs::write(dir.join("image.png"), "image").expect("write image");
@@ -21,12 +23,24 @@ fn lists_folders_first_then_markdown_notes() {
     let entries = browser::list(dir).expect("list directory");
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
 
-    assert_eq!(names, ["Alpha", "beta", "folder.md", "note.md", "UPPER.MD"]);
+    assert_eq!(
+        names,
+        [
+            ".hidden",
+            "Alpha",
+            "beta",
+            "folder.md",
+            ".hidden.md",
+            "note.md",
+            "UPPER.MD"
+        ]
+    );
+    assert!(!names.contains(&".git"), "`.git` is never listed");
     assert!(entries[0].is_dir);
-    assert!(entries[2].is_dir);
-    assert!(!entries[3].is_dir);
-    assert_eq!(entries[3].path, dir.join("note.md"));
-    assert!(entries[3].modified.is_some());
+    assert!(entries[3].is_dir);
+    assert!(!entries[4].is_dir);
+    assert_eq!(entries[5].path, dir.join("note.md"));
+    assert!(entries[5].modified.is_some());
 }
 
 #[test]
@@ -154,7 +168,7 @@ fn folder_preview_is_the_newest_markdown_note_at_any_depth() {
 }
 
 #[test]
-fn folder_preview_skips_hidden_names() {
+fn folder_preview_includes_dot_notes_but_skips_dot_git() {
     use std::time::{Duration, SystemTime};
 
     let temp = tempdir().expect("temp dir");
@@ -168,11 +182,15 @@ fn folder_preview_skips_hidden_names() {
     write_note_at(&dir.join("docs/.hidden.md"), base + Duration::from_secs(90));
     write_note_at(
         &dir.join("docs/.hidden/inner.md"),
-        base + Duration::from_secs(90),
+        base + Duration::from_secs(80),
     );
     write_note_at(
         &dir.join("docs/nested/.secret.md"),
-        base + Duration::from_secs(90),
+        base + Duration::from_secs(70),
+    );
+    write_note_at(
+        &dir.join("docs/.git/newest.md"),
+        base + Duration::from_secs(120),
     );
 
     let entries = list_with_scans(dir);
@@ -180,10 +198,10 @@ fn folder_preview_skips_hidden_names() {
         .iter()
         .find(|entry| entry.name == "docs")
         .expect("docs");
-    assert_eq!(preview_title(docs), Some("found"));
+    assert_eq!(preview_title(docs), Some(".hidden"));
     assert_eq!(
         docs.preview.as_ref().expect("preview").modified,
-        base + Duration::from_secs(20)
+        base + Duration::from_secs(90)
     );
 }
 
@@ -284,6 +302,8 @@ fn folder_children_are_direct_and_visible_only() {
     fs::create_dir_all(docs.join("sub")).expect("create subfolder");
     fs::create_dir_all(docs.join("empty")).expect("create empty folder");
     fs::create_dir_all(docs.join(".hidden")).expect("create hidden folder");
+    fs::create_dir_all(docs.join(".git")).expect("create .git folder");
+    fs::write(docs.join(".git/x.md"), "note").expect("write .git note");
     fs::write(docs.join("a.md"), "note").expect("write a");
     fs::write(docs.join("b.MD"), "note").expect("write b");
     fs::write(docs.join("ignored.txt"), "text").expect("write text");
@@ -298,8 +318,8 @@ fn folder_children_are_direct_and_visible_only() {
     assert_eq!(
         docs_entry.children,
         Some(browser::ChildCounts {
-            folders: 2,
-            notes: 2
+            folders: 3,
+            notes: 3
         })
     );
     assert!(
@@ -358,17 +378,26 @@ fn code_files_are_hidden_by_default_and_filtered_by_extension() {
     assert!(!filter.allows(std::ffi::OsStr::new("note.md")));
     let entries = browser::list_with(dir, &filter).expect("filtered list");
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["docs", "note.md", "main.py", "config.toml"]);
+    assert_eq!(
+        names,
+        ["docs", "note.md", ".hidden.py", "main.py", "config.toml"]
+    );
     assert_eq!(entries[0].kind(), EntryKind::Folder);
     assert_eq!(entries[1].kind(), EntryKind::Note);
     assert_eq!(entries[2].kind(), EntryKind::Code);
     assert_eq!(entries[3].kind(), EntryKind::Code);
+    assert_eq!(entries[4].kind(), EntryKind::Code);
     assert!(!entries.iter().any(|entry| entry.name == "image.png"));
-    assert!(!entries.iter().any(|entry| entry.name == ".hidden.py"));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.name == ".hidden.py" && entry.kind() == EntryKind::Code),
+        "allowed dot code file is listed"
+    );
 }
 
 #[test]
-fn star_extension_lists_every_visible_non_markdown_file() {
+fn star_extension_lists_every_non_markdown_file() {
     use naskah::browser::{CodeExtensions, EntryKind};
 
     let temp = tempdir().expect("temp dir");
@@ -384,9 +413,50 @@ fn star_extension_lists_every_visible_non_markdown_file() {
     assert!(!filter.allows(std::ffi::OsStr::new("note.md")));
     let entries = browser::list_with(dir, &filter).expect("star list");
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["note.md", "image.png", "main.py", "README"]);
+    assert_eq!(
+        names,
+        ["note.md", "image.png", "main.py", ".hidden", "README"]
+    );
     assert_eq!(entries[0].kind(), EntryKind::Note);
     assert_eq!(entries[1].kind(), EntryKind::Code);
+}
+
+#[test]
+fn dot_entries_obey_code_filter_and_skip_dot_git() {
+    use naskah::browser::{CodeExtensions, EntryKind};
+
+    let temp = tempdir().expect("temp dir");
+    let dir = temp.path();
+    fs::create_dir(dir.join(".config")).expect("create .config");
+    fs::write(dir.join(".config/settings.toml"), "key = 1").expect("write settings");
+    fs::write(dir.join(".env.md"), "note").expect("write .env note");
+    fs::write(dir.join("main.rs"), "fn main() {}").expect("write rs");
+    fs::create_dir(dir.join(".git")).expect("create .git");
+    fs::write(dir.join(".git/x.md"), "git").expect("write .git note");
+    fs::write(dir.join(".gitignore"), "target\n").expect("write gitignore");
+
+    let star = CodeExtensions::parse(["*"]);
+    let entries = browser::list_with(dir, &star).expect("star list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, [".config", ".env.md", "main.rs", ".gitignore"]);
+    assert!(!names.contains(&".git"), "`.git` is never listed");
+    let config = entries
+        .iter()
+        .find(|entry| entry.name == ".config")
+        .expect(".config");
+    assert!(config.is_dir);
+    let config_children = browser::list_with(&dir.join(".config"), &star).expect("list .config");
+    assert!(
+        config_children
+            .iter()
+            .any(|entry| entry.name == "settings.toml" && entry.kind() == EntryKind::Code),
+        "`.config` is navigable"
+    );
+
+    let entries = browser::list(dir).expect("default list");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, [".config", ".env.md"]);
+    assert!(!names.contains(&".gitignore"));
 }
 
 #[test]
@@ -520,7 +590,7 @@ fn gitignore_toggle_hides_matching_entries_with_nested_and_negated_rules() {
     let nested = browser::list_filtered(dir, &dir.join("nested"), &code, true)
         .expect("filtered nested list");
     let names: Vec<&str> = nested.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["keep.md"]);
+    assert_eq!(names, ["keep.md", ".gitignore"]);
 }
 
 #[test]
