@@ -13,7 +13,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 - Creates the config file and any missing parent directories with commented defaults on first run.
 - Writes the bundled example theme to `themes/example/theme.toml` beside the config file on every config load, creating any missing directories. The file is overwritten if it already exists, so an install or upgrade always gets the template that matches the installed version. It is reference material only: copy it to `themes/<name>/theme.toml` before editing, then select that name with `theme = "<name>"`.
 - Parses TOML with serde. Missing keys use defaults, and unknown keys (including the legacy `pager`) are ignored.
-- Never rewrites an existing config file.
+- Never rewrites an existing config file at load; the only rewrite is the in-app ignore action, which appends to `code_extensions_exclude` in place (see `exclude_extensions` below).
 - Resolves `notes_dir`: empty means the current working directory, a leading `~` or `~/` expands to `$HOME`, and relative paths are joined to the current working directory so the result is absolute.
 - Resolves `editor`: the trimmed config value wins, then a non-empty `$EDITOR`, otherwise `None`.
 - Reads `fetch_remote_images` (default `true`). When false, the app disables `http`/`https` image fetching; local images still render.
@@ -38,6 +38,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 - `std::path` — build and resolve paths.
 - `serde` — deserialize the TOML values.
 - `toml` — parse the config file.
+- `toml_edit` — append to `code_extensions_exclude` while preserving comments, formatting, and unrelated keys.
 - `crate::browser` — `CodeExtensions` for the parsed code-file visibility allowlist and denylist.
 - `respect_gitignore` — raw boolean stored on `Config` for browser/folder-scan/search filtering.
 - `crate::ui::theme` — the `Theme` value and `ThemeError` raised while loading the theme file.
@@ -47,6 +48,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 
 ```rust
 pub struct Config {
+    pub config_path: PathBuf,
     pub notes_dir: PathBuf,
     pub editor: Option<String>,
     pub fetch_remote_images: bool,
@@ -67,6 +69,10 @@ impl Config {
     ) -> Result<Config, ConfigError>;
 }
 
+pub fn config_path() -> Result<PathBuf, ConfigError>;
+pub fn exclude_extensions(path: &Path, extensions: &[String]) -> Result<(), ConfigError>;
+```
+
 pub enum ConfigError {
     NoConfigDir,
     CurrentDir(std::io::Error),
@@ -81,12 +87,14 @@ pub enum ConfigError {
 }
 ```
 
+- `Config.config_path` is the file the config was loaded from; `config_path()` returns the same path `load()` uses (dev-local path in debug builds, otherwise `XDG_CONFIG_HOME`/`HOME`-based), without reading the file.
+- `exclude_extensions(path, extensions)` appends normalized extensions (trimmed, leading dots stripped, lowercased, deduplicated against existing entries case-insensitively) to `code_extensions_exclude` in the existing file at `path`, preserving comments, formatting, and unrelated keys via `toml_edit`. The file must already exist and parse as a valid config; a missing file (`ConfigError::Read`), invalid TOML or a non-array exclusion key (`ConfigError::Parse`), or a write failure (`ConfigError::Write`) leaves the file untouched. When every extension is already present the file is not rewritten.
 - `Config.notes_dir` is always absolute.
 - `Config.editor` is `None` when neither the config file nor `$EDITOR` sets an editor.
 - `Config.fetch_remote_images` defaults to `true` when the key is absent.
 - `Config.wikilinks` defaults to `true`; `Config.link_opener` is the trimmed command string or `None` when empty.
 - `Config.respect_gitignore` defaults to `false`; new config files include `respect_gitignore = false` with a comment.
-- `Config.code_extensions` is `CodeExtensions::markdown_only()` when the keys are absent or empty, otherwise the normalized allowlist minus the `code_extensions_exclude` denylist (`code_extensions = ["py", "rs"]` or `["*"]`). Existing config files are not rewritten; new config files include both keys as `[]` with comments.
+- `Config.code_extensions` is `CodeExtensions::markdown_only()` when the keys are absent or empty, otherwise the normalized allowlist minus the `code_extensions_exclude` denylist (`code_extensions = ["py", "rs"]` or `["*"]`). Loading never rewrites an existing config file; new config files include both keys as `[]` with comments. The only runtime rewrite is `exclude_extensions`, called by the binary for the in-app ignore action (`i`).
 - `Config.theme` is resolved at load time: `Theme::default()` unless `theme` names a valid theme file. An invalid name is `ThemeError::InvalidName`; a missing file, invalid TOML, or invalid color is reported with the theme file path.
 - `load()` reads the process environment. In debug builds it selects the project-local `.naskah/naskah.toml` instead of the standard path; release builds use the standard path. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
 - `load_from()` also installs or refreshes `themes/example/theme.toml` relative to the config file. Failure to create that directory or write the template returns `CreateExampleThemeDir` or `WriteExampleTheme`.

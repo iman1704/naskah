@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use naskah::config::{Config, ConfigError};
+use naskah::config::{Config, ConfigError, exclude_extensions};
 use tempfile::tempdir;
 
 fn write_config(path: &Path, contents: &str) {
@@ -268,4 +268,106 @@ fn code_extensions_default_to_markdown_only_and_can_be_configured() {
     assert!(!config.code_extensions.allows(OsStr::new("image.png")));
     assert!(config.code_extensions.allows(OsStr::new("lib.rs")));
     assert!(!config.code_extensions.allows(OsStr::new("notes.md")));
+}
+
+#[test]
+fn exclude_extensions_preserves_comments_other_keys_and_existing_entries() {
+    use std::ffi::OsStr;
+
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let cwd = temp.path().join("work");
+    write_config(
+        &config_path,
+        "# keep me\ncode_extensions = [\"*\"]\n\n# hidden types\ncode_extensions_exclude = [\"png\"] # trailing\neditor = \"vim\" # editor comment\n",
+    );
+
+    exclude_extensions(&config_path, &["rs".to_owned()]).expect("exclude rs");
+
+    let contents = fs::read_to_string(&config_path).expect("read config");
+    assert!(contents.contains("# keep me"), "{contents}");
+    assert!(contents.contains("# hidden types"), "{contents}");
+    assert!(contents.contains("# trailing"), "{contents}");
+    assert!(
+        contents.contains("editor = \"vim\" # editor comment"),
+        "{contents}"
+    );
+    assert!(contents.contains("\"png\""), "{contents}");
+    assert!(contents.contains("\"rs\""), "{contents}");
+
+    let config = Config::load_from(&config_path, &cwd, None, None).expect("reload config");
+    assert_eq!(config.editor.as_deref(), Some("vim"));
+    assert!(!config.code_extensions.allows(OsStr::new("main.rs")));
+    assert!(!config.code_extensions.allows(OsStr::new("image.png")));
+    assert!(config.code_extensions.allows(OsStr::new("main.py")));
+}
+
+#[test]
+fn exclude_extensions_creates_the_key_when_missing() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    write_config(&config_path, "editor = \"vim\"\n# only editor\n");
+
+    exclude_extensions(&config_path, &["rs".to_owned()]).expect("exclude rs");
+
+    let contents = fs::read_to_string(&config_path).expect("read config");
+    assert!(contents.contains("# only editor"), "{contents}");
+    assert!(contents.contains("code_extensions_exclude"), "{contents}");
+    assert!(contents.contains("\"rs\""), "{contents}");
+}
+
+#[test]
+fn exclude_extensions_errors_without_creating_a_missing_file() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("missing/naskah.toml");
+
+    let error = exclude_extensions(&config_path, &["rs".to_owned()]).expect_err("missing file");
+
+    assert!(matches!(error, ConfigError::Read { .. }), "{error}");
+    assert!(!config_path.exists());
+}
+
+#[test]
+fn exclude_extensions_deduplicates_case_insensitively() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    write_config(&config_path, "code_extensions_exclude = []\n");
+
+    exclude_extensions(
+        &config_path,
+        &["RS".to_owned(), ".rs".to_owned(), " rs ".to_owned()],
+    )
+    .expect("exclude rs");
+
+    let contents = fs::read_to_string(&config_path).expect("read config");
+    assert_eq!(
+        contents.to_ascii_lowercase().matches("\"rs\"").count(),
+        1,
+        "{contents}"
+    );
+
+    // Idempotent: a second identical call adds nothing.
+    exclude_extensions(&config_path, &["rs".to_owned()]).expect("exclude rs again");
+    let after = fs::read_to_string(&config_path).expect("read config again");
+    assert_eq!(
+        after.to_ascii_lowercase().matches("\"rs\"").count(),
+        1,
+        "{after}"
+    );
+}
+
+#[test]
+fn exclude_extensions_rejects_invalid_toml_without_touching_the_file() {
+    let temp = tempdir().expect("temp dir");
+    let config_path = temp.path().join("naskah.toml");
+    let original = "code_extensions_exclude = [\n";
+    write_config(&config_path, original);
+
+    let error = exclude_extensions(&config_path, &["rs".to_owned()]).expect_err("invalid TOML");
+
+    assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read config"),
+        original
+    );
 }

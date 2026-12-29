@@ -21,6 +21,7 @@ serde_yaml = "0.9"
 syntect = { version = "5.2", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes"] }
 thiserror = "2"
 toml = "1"
+toml_edit = "0.25"
 notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false }
 pulldown-cmark-mdcat = { version = "2.21", default-features = false, features = ["ratatui"] }

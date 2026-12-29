@@ -2,13 +2,16 @@
 //! resolve the notes directory, editor command, remote-image switch, link
 //! settings, and color theme.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::Error as _;
 use thiserror::Error;
+use toml_edit::{Array, DocumentMut, Item, Value};
 
 use crate::browser::CodeExtensions;
 use crate::ui::theme::{Theme, ThemeError};
@@ -43,7 +46,7 @@ respect_gitignore = false
 
 # File extensions shown in the browser's FILES section. Empty lists markdown
 # notes only. Leading dots are optional and extensions are case-insensitive;
-# \"*\" shows every non-hidden non-markdown file.
+# \"*\" shows every non-markdown file.
 code_extensions = []
 
 # Extensions hidden from FILES even when code_extensions allows them. The
@@ -93,6 +96,8 @@ fn default_true() -> bool {
 /// Resolved settings used by the rest of Naskah.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Path this configuration was loaded from.
+    pub config_path: PathBuf,
     /// Absolute directory that holds the notes.
     pub notes_dir: PathBuf,
     /// Editor command from the config or `$EDITOR`; `None` when neither is set.
@@ -114,6 +119,22 @@ pub struct Config {
     pub code_extensions: CodeExtensions,
 }
 
+/// Return the config path used by [`Config::load`].
+///
+/// Debug builds prefer the project-local config; release builds use
+/// `XDG_CONFIG_HOME` or `HOME`.
+pub fn config_path() -> Result<PathBuf, ConfigError> {
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+
+    match dev_config_path() {
+        Some(path) => Ok(path),
+        None => config_path_from(xdg_config_home.as_deref(), home.as_deref()),
+    }
+}
+
 impl Config {
     /// Load the standard config file, creating it with defaults on first run.
     ///
@@ -122,16 +143,11 @@ impl Config {
     /// never touches the real config under `~/.config`. Release builds always
     /// use the standard config path.
     pub fn load() -> Result<Self, ConfigError> {
-        let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let path = config_path()?;
+        let cwd = env::current_dir().map_err(ConfigError::CurrentDir)?;
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty());
-
-        let path = match dev_config_path() {
-            Some(path) => path,
-            None => config_path_from(xdg_config_home.as_deref(), home.as_deref())?,
-        };
-        let cwd = env::current_dir().map_err(ConfigError::CurrentDir)?;
         let editor_env = env::var("EDITOR").ok();
 
         Self::load_from(&path, &cwd, home.as_deref(), editor_env.as_deref())
@@ -180,6 +196,7 @@ impl Config {
         };
 
         Ok(Self {
+            config_path: path.to_path_buf(),
             notes_dir: resolve_notes_dir(notes_dir.trim(), cwd, home)?,
             editor,
             fetch_remote_images,
@@ -193,6 +210,74 @@ impl Config {
             ),
         })
     }
+}
+
+/// Add extensions to `code_extensions_exclude`, preserving the existing TOML
+/// formatting and comments. The config file must already exist and be valid.
+///
+/// New values are trimmed, stripped of leading dots, lowercased, and
+/// deduplicated. Existing values are left untouched and compared using the
+/// same normalization. If every value is already present, the file is not
+/// rewritten.
+pub fn exclude_extensions(path: &Path, extensions: &[String]) -> Result<(), ConfigError> {
+    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    // Validate both TOML syntax and the typed config before editing. In
+    // particular, this guarantees that an existing exclusion key is an array
+    // of strings, so a non-array cannot be silently replaced.
+    parse(path, &contents)?;
+    let mut document = contents
+        .parse::<DocumentMut>()
+        .map_err(|error| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: toml::de::Error::custom(error.to_string()),
+        })?;
+
+    let extensions: BTreeSet<String> = extensions
+        .iter()
+        .filter_map(|extension| normalise_extension(extension))
+        .collect();
+
+    if let Some(item) = document.get_mut("code_extensions_exclude") {
+        let array = item.as_array_mut().ok_or_else(|| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: toml::de::Error::custom("code_extensions_exclude must be an array"),
+        })?;
+        let existing: BTreeSet<String> = array
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(normalise_extension)
+            .collect();
+        let mut changed = false;
+        for extension in extensions {
+            if !existing.contains(&extension) {
+                array.push(extension);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+    } else {
+        let mut array = Array::new();
+        for extension in extensions {
+            array.push(extension);
+        }
+        document.insert("code_extensions_exclude", Item::Value(Value::Array(array)));
+    }
+
+    fs::write(path, document.to_string()).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn normalise_extension(value: &str) -> Option<String> {
+    let value = value.trim().trim_start_matches('.').to_ascii_lowercase();
+    (!value.is_empty()).then_some(value)
 }
 
 /// Errors from loading and resolving Naskah's configuration.
