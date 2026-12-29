@@ -106,6 +106,61 @@ impl CodeExtensions {
         }
         extension.is_some_and(|extension| self.extensions.contains(&extension))
     }
+
+    /// The normalized allowlist, without leading dots or exclusions.
+    ///
+    /// An allowlist containing `*` is represented by `["*"]` alone.
+    pub fn allowed(&self) -> Vec<String> {
+        if self.all {
+            vec!["*".to_owned()]
+        } else {
+            self.extensions.iter().cloned().collect()
+        }
+    }
+
+    /// The normalized exclusion list, without leading dots.
+    ///
+    /// When exclusions contain `*`, it is returned first, followed by any
+    /// named exclusions.
+    pub fn excluded(&self) -> Vec<String> {
+        let mut excluded = Vec::with_capacity(self.excluded.len() + usize::from(self.excluded_all));
+        if self.excluded_all {
+            excluded.push("*".to_owned());
+        }
+        excluded.extend(self.excluded.iter().cloned());
+        excluded
+    }
+
+    /// Whether the denylist excludes `name`, independently of the allowlist.
+    ///
+    /// Markdown is never excluded. Named exclusions do not match files
+    /// without an extension; an excluded `*` does.
+    pub fn is_excluded(&self, name: &OsStr) -> bool {
+        !is_markdown(name)
+            && (self.excluded_all
+                || Path::new(name)
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|extension| self.excluded.contains(&extension)))
+    }
+
+    /// Return a copy with normalized extensions added to the denylist.
+    ///
+    /// Empty values are ignored and `*` excludes every non-markdown file.
+    pub fn with_exclusions_added(&self, extensions: &[String]) -> Self {
+        let mut updated = self.clone();
+        for extension in extensions {
+            match normalise(extension).as_deref() {
+                Some("*") => updated.excluded_all = true,
+                Some(extension) => {
+                    updated.excluded.insert(extension.to_owned());
+                }
+                None => {}
+            }
+        }
+        updated
+    }
 }
 
 /// Trim, strip leading dots, and lowercase a configured extension value;
@@ -463,4 +518,51 @@ fn is_markdown(name: &OsStr) -> bool {
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_accessors_return_normalized_sorted_values() {
+        let filter = CodeExtensions::parse_with_exclusions([".RS", "py", "rs"], ["PNG", ".py"]);
+        assert_eq!(filter.allowed(), ["py", "rs"]);
+        assert_eq!(filter.excluded(), ["png", "py"]);
+
+        let all = CodeExtensions::parse_with_exclusions(["*", "rs"], ["*", "png"]);
+        assert_eq!(all.allowed(), ["*"]);
+        assert_eq!(all.excluded(), ["*", "png"]);
+    }
+
+    #[test]
+    fn exclusion_checks_cover_markdown_named_extensions_and_extensionless_files() {
+        let named = CodeExtensions::parse_with_exclusions(["*"], ["rs"]);
+        assert!(named.is_excluded(OsStr::new("MAIN.RS")));
+        assert!(!named.is_excluded(OsStr::new("main.py")));
+        assert!(!named.is_excluded(OsStr::new("README")));
+        assert!(!named.is_excluded(OsStr::new("note.md")));
+
+        let all = named.with_exclusions_added(&["*".to_owned()]);
+        assert!(all.is_excluded(OsStr::new("README")));
+        assert!(all.is_excluded(OsStr::new("main.py")));
+        assert!(!all.is_excluded(OsStr::new("note.md")));
+    }
+
+    #[test]
+    fn adding_exclusions_normalizes_and_leaves_the_original_unchanged() {
+        let original = CodeExtensions::parse(["*"]);
+        let updated = original.with_exclusions_added(&[
+            " RS ".to_owned(),
+            ".rs".to_owned(),
+            String::new(),
+            ".PY".to_owned(),
+        ]);
+
+        assert_eq!(updated.excluded(), ["py", "rs"]);
+        assert!(original.excluded().is_empty());
+        assert!(!updated.allows(OsStr::new("main.rs")));
+        assert!(!updated.allows(OsStr::new("main.py")));
+        assert!(updated.allows(OsStr::new("main.txt")));
+    }
 }
