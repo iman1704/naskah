@@ -9,6 +9,7 @@
 //! extracted link. `rewrite_links` applies those labels to a source string
 //! using the byte ranges from extraction.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -194,6 +195,13 @@ fn rewrite(source: &str, links: &[RenderLink], wikilinks: bool, plain: bool) -> 
     if wikilinks {
         options |= Options::ENABLE_WIKILINKS;
     }
+    // Tier 0 links already produced edits above; the parse below only adds
+    // deferred links, so a hash set keeps the membership check O(1) per link
+    // instead of scanning every Tier 0 link for each one.
+    let tier0: HashSet<(usize, usize)> = links
+        .iter()
+        .map(|link| (link.range.start, link.range.end))
+        .collect();
     let mut active: Option<LinkBuilder> = None;
     for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
         match event {
@@ -208,7 +216,7 @@ fn rewrite(source: &str, links: &[RenderLink], wikilinks: bool, plain: bool) -> 
                 let Some(link) = active.take() else {
                     continue;
                 };
-                if links.iter().any(|candidate| candidate.range == link.range) {
+                if tier0.contains(&(link.range.start, link.range.end)) {
                     continue;
                 }
                 let display = if link.display.trim().is_empty() {
@@ -400,5 +408,20 @@ mod tests {
         assert!(rewritten.contains("file"));
         assert!(!rewritten.contains("[file](data.csv)"));
         assert!(links.is_empty());
+    }
+
+    #[test]
+    fn rewrite_numbers_every_tier0_link_once_among_deferred_links() {
+        let source = "[a](a.md) [ref][x] [b](b.md) [c](c.md)\n\n[x]: d.md\n";
+        let links = render_links(source, "note", true);
+        assert_eq!(links.len(), 3);
+
+        let rewritten = rewrite_links(source, &links, true);
+
+        assert!(rewritten.contains("a[1]"));
+        assert!(rewritten.contains("b[2]"));
+        assert!(rewritten.contains("c[3]"));
+        // The deferred reference link is neutralised, not numbered.
+        assert!(!rewritten.contains("ref["));
     }
 }

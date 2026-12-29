@@ -757,6 +757,11 @@ fn render_environment(path: &Path) -> Option<Environment> {
 /// fallbacks distinct; the prefix has no display width, so the visible alt
 /// text is unchanged.
 fn unique_image_alts(source: &str) -> String {
+    // A markdown image always begins with `![`; when the source cannot contain
+    // one, skip the whole parse and return the text unchanged.
+    if !source.contains("![") {
+        return source.to_owned();
+    }
     let body = strip_frontmatter(source);
     let base = source.len() - body.len();
     let mut positions: Vec<usize> = Parser::new_ext(body, markdown_options(false))
@@ -798,6 +803,9 @@ fn prepare_source(
     wikilinks: bool,
     overlays: bool,
 ) -> (String, Vec<RenderLink>) {
+    if !may_contain_links(raw) {
+        return (raw.to_owned(), Vec::new());
+    }
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -812,6 +820,18 @@ fn prepare_source(
         append_source_footer(&mut source, &links);
     }
     (unique_image_alts(&source), links)
+}
+
+/// Whether `source` can contain any markdown link at all.
+///
+/// Every link the extractor recognises needs a `[` (inline, reference,
+/// shortcut, or wikilink), a `<` (autolink or email autolink), or an
+/// `http(s)://` bare URL. When none is present the note has no Tier 0 links and
+/// nothing for `rewrite_links` to neutralise, so the extract and rewrite parses
+/// are skipped. Images also contain a `[`, so [`unique_image_alts`] is
+/// unaffected.
+fn may_contain_links(source: &str) -> bool {
+    source.contains('[') || source.contains('<') || source.contains("://")
 }
 
 /// Whether the image-overlay widget has any work beyond plain text.
@@ -1446,6 +1466,37 @@ mod tests {
         assert!(rewritten.contains("![\u{200B}Logo](a.png)"));
         assert!(rewritten.contains("![\u{200B}\u{200B}Logo](b.png)"));
         assert!(rewritten.contains("```\n![Logo](c.png)\n```"));
+    }
+
+    #[test]
+    fn unique_image_alts_leaves_a_source_without_images_unchanged() {
+        let source = "# Title\n\nPlain text with an exclamation! and a bracket [here].\n";
+
+        assert_eq!(unique_image_alts(source), source);
+    }
+
+    #[test]
+    fn unique_image_alts_leaves_escaped_image_syntax_unchanged() {
+        // `![` is present, so the parse runs, but there is no image event.
+        let source = "Literal \\![not an image](x.png) text.\n";
+
+        assert_eq!(unique_image_alts(source), source);
+    }
+
+    #[test]
+    fn a_note_without_link_syntax_has_no_render_links() {
+        let (_temp, reader) = note("# Title\n\nPlain words and numbers 12345, no delimiters.\n");
+
+        assert!(reader.links.is_empty());
+        assert!(rendered_text(&reader).contains("Plain words"));
+    }
+
+    #[test]
+    fn a_bare_url_still_yields_a_render_link() {
+        let (_temp, reader) = note("See https://example.com/x for details.\n");
+
+        assert_eq!(reader.links.len(), 1);
+        assert_eq!(reader.links[0].footer, "https://example.com/x");
     }
 
     #[test]
