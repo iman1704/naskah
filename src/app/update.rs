@@ -1,5 +1,6 @@
 //! Key and event routing for the browser and reader.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -198,6 +199,7 @@ impl App {
             KeyCode::Char('x') => self.cut_selection(),
             KeyCode::Char('p') => return self.do_paste(),
             KeyCode::Char('d') => self.request_trash(),
+            KeyCode::Char('i') => return self.ignore_effect(),
             KeyCode::Char('a') => self.open_new_note(),
             KeyCode::Char('A') => self.open_new_folder(),
             KeyCode::Char('R') => self.open_rename(),
@@ -233,6 +235,45 @@ impl App {
             path: parent.to_path_buf(),
             reselect: Some(self.notes_dir.clone()),
         }]
+    }
+
+    fn ignore_effect(&mut self) -> Vec<Effect> {
+        let entries = self.operation_entries();
+        if entries.is_empty() {
+            self.status = Some("nothing selected".to_owned());
+            return Vec::new();
+        }
+
+        let mut extensions = BTreeSet::new();
+        for entry in &entries {
+            if entry.is_dir || !entry.is_code() {
+                continue;
+            }
+            if let Some(extension) = Path::new(&entry.name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .filter(|extension| !extension.is_empty())
+            {
+                extensions.insert(extension);
+            }
+        }
+
+        if extensions.is_empty() {
+            self.status = Some("nothing to ignore: select a code or text file".to_owned());
+            return Vec::new();
+        }
+
+        self.selection.clear();
+        let extensions: Vec<String> = extensions.into_iter().collect();
+        // `apply_effects` pops from the end, so persistence runs before the
+        // refresh reads the listing with the updated filter.
+        vec![
+            Effect::RefreshDirectory {
+                dir: self.notes_dir.clone(),
+            },
+            Effect::IgnoreExtensions { extensions },
+        ]
     }
 
     fn enter_effect(&mut self) -> Vec<Effect> {
@@ -525,5 +566,128 @@ fn is_quit_key(key: &KeyEvent) -> bool {
         KeyCode::Char('q') => key.modifiers.is_empty(),
         KeyCode::Char('c') => key.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::CodeExtensions;
+
+    fn entry(name: &str, is_dir: bool) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: PathBuf::from("/notes").join(name),
+            is_dir,
+            modified: None,
+            preview: None,
+            children: None,
+        }
+    }
+
+    fn app_with(entries: Vec<Entry>) -> App {
+        let mut app = App::new(PathBuf::from("/notes"), entries);
+        app.code_extensions = CodeExtensions::parse(["*"]);
+        app
+    }
+
+    fn press_ignore(app: &mut App) -> Vec<Effect> {
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+        )))
+    }
+
+    #[test]
+    fn ignore_on_a_code_file_emits_the_extension_and_clears_the_selection() {
+        let mut app = app_with(vec![entry("main.rs", false)]);
+        app.selection.insert(PathBuf::from("/notes/main.rs"));
+
+        let effects = press_ignore(&mut app);
+
+        assert!(
+            effects.contains(&Effect::IgnoreExtensions {
+                extensions: vec!["rs".to_owned()],
+            }),
+            "{effects:?}"
+        );
+        assert!(
+            effects.contains(&Effect::RefreshDirectory {
+                dir: PathBuf::from("/notes"),
+            }),
+            "{effects:?}"
+        );
+        assert!(app.selection.is_empty());
+    }
+
+    #[test]
+    fn ignore_on_a_folder_is_refused() {
+        let mut app = app_with(vec![entry("docs", true)]);
+
+        let effects = press_ignore(&mut app);
+
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::IgnoreExtensions { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("nothing to ignore: select a code or text file")
+        );
+    }
+
+    #[test]
+    fn ignore_on_a_note_is_refused() {
+        let mut app = app_with(vec![entry("note.md", false)]);
+
+        let effects = press_ignore(&mut app);
+
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::IgnoreExtensions { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("nothing to ignore: select a code or text file")
+        );
+    }
+
+    #[test]
+    fn ignore_on_multiple_selected_files_collects_every_extension() {
+        let mut app = app_with(vec![entry("main.rs", false), entry("script.py", false)]);
+        app.selection.insert(PathBuf::from("/notes/main.rs"));
+        app.selection.insert(PathBuf::from("/notes/script.py"));
+
+        let effects = press_ignore(&mut app);
+
+        assert!(
+            effects.contains(&Effect::IgnoreExtensions {
+                extensions: vec!["py".to_owned(), "rs".to_owned()],
+            }),
+            "{effects:?}"
+        );
+        assert!(app.selection.is_empty());
+    }
+
+    #[test]
+    fn ignore_on_an_extensionless_code_file_is_refused() {
+        let mut app = app_with(vec![entry("README", false)]);
+
+        let effects = press_ignore(&mut app);
+
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::IgnoreExtensions { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("nothing to ignore: select a code or text file")
+        );
     }
 }

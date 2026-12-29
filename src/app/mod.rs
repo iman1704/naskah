@@ -92,6 +92,8 @@ pub struct App {
     pub code_view: Option<CodeViewer>,
     /// Non-markdown extensions listed in `FILES`; empty is markdown-only.
     pub code_extensions: CodeExtensions,
+    /// Config file used to persist browser filter changes, when known.
+    pub config_path: Option<PathBuf>,
     /// Whether `.gitignore` files under `root` hide entries from the browser,
     /// folder scans, and search.
     pub respect_gitignore: bool,
@@ -203,6 +205,7 @@ impl App {
             reader: None,
             code_view: None,
             code_extensions: CodeExtensions::markdown_only(),
+            config_path: None,
             respect_gitignore: false,
             history: None,
             search: None,

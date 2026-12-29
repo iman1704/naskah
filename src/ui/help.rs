@@ -13,7 +13,7 @@ pub fn draw(frame: &mut Frame, theme: &Theme, area: Rect) {
     }
 
     let width = area.width.saturating_sub(4).min(54);
-    let height = area.height.saturating_sub(2).min(27);
+    let height = area.height.saturating_sub(2).min(28);
     if width < 8 || height < 4 {
         return;
     }
@@ -48,6 +48,7 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         line("y / x", "copy / cut", theme),
         line("p", "paste", theme),
         line("d", "trash", theme),
+        line("i", "ignore file extension", theme),
         line("a / A", "new note / folder", theme),
         line("R", "rename", theme),
         line("/", "search", theme),

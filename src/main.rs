@@ -55,6 +55,7 @@ fn run() -> Result<(), Error> {
     let mut app = App::new(config.notes_dir, entries);
     app.set_wikilinks(wikilinks);
     app.code_extensions = config.code_extensions;
+    app.config_path = Some(config.config_path.clone());
     app.respect_gitignore = config.respect_gitignore;
     app.start_search_index();
     app.theme = config.theme;
@@ -526,6 +527,31 @@ fn apply_effects(
                     },
                 };
                 pending.extend(app.update(message));
+            }
+            Effect::IgnoreExtensions { extensions } => {
+                let Some(path) = app.config_path.clone() else {
+                    app.error = Some("no config file path known; cannot persist ignore".to_owned());
+                    continue;
+                };
+                match config::exclude_extensions(&path, &extensions) {
+                    Ok(()) => {
+                        app.code_extensions =
+                            app.code_extensions.with_exclusions_added(&extensions);
+                        let ignored = extensions
+                            .iter()
+                            .map(|extension| format!(".{extension}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        app.status = Some(format!("ignored {ignored}"));
+                        app.request_search_rebuild();
+                        for pending_effect in app.take_pending_effects() {
+                            workers.start(pending_effect);
+                        }
+                    }
+                    Err(error) => {
+                        app.error = Some(format!("could not save ignored extensions: {error}"));
+                    }
+                }
             }
             effect @ (Effect::BuildIndex { .. }
             | Effect::BuildSearch { .. }

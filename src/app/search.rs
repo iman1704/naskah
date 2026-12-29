@@ -324,7 +324,7 @@ impl App {
         self.request_search_rebuild();
     }
 
-    pub(super) fn request_search_rebuild(&mut self) {
+    pub fn request_search_rebuild(&mut self) {
         self.search_request = self.search_request.wrapping_add(1);
         self.search_index_pending = true;
         self.pending_effects.push(Effect::BuildSearch {

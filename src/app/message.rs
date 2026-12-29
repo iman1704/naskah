@@ -67,6 +67,8 @@ pub enum Effect {
     /// Success reports back with [`Msg::RefreshLoaded`], failure with
     /// [`Msg::RefreshFailed`]; the listing is reconciled, not reset.
     RefreshDirectory { dir: PathBuf },
+    /// Persist these extensions to the config denylist and refresh the listing.
+    IgnoreExtensions { extensions: Vec<String> },
     /// Open `path` in the external editor. The event loop suspends the
     /// terminal around the editor and refreshes afterwards.
     OpenEditor { path: PathBuf },
