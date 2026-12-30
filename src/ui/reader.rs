@@ -205,7 +205,7 @@ fn visible_search_content(reader: &Reader, theme: &Theme, height: u16) -> Text<'
 
 /// Split a rendered line's spans at search match boundaries and patch highlight
 /// styles onto the split pieces while preserving each span's markdown style.
-fn highlight_line(
+pub(super) fn highlight_line(
     line: &Line<'static>,
     highlights: &[HighlightRange],
     theme: &Theme,
@@ -340,7 +340,13 @@ fn draw_help(
 
 /// Render the inline reader search query prompt with a block cursor, keeping
 /// the cursor visible by truncating the query from the left.
-fn draw_search_prompt(frame: &mut Frame, query: &str, cursor: usize, theme: &Theme, area: Rect) {
+pub(super) fn draw_search_prompt(
+    frame: &mut Frame,
+    query: &str,
+    cursor: usize,
+    theme: &Theme,
+    area: Rect,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -391,7 +397,7 @@ fn search_value_spans(
 
 /// Render the confirmed search counter and query followed by concise hints,
 /// truncated from the right to the available width.
-fn draw_search_confirmed(
+pub(super) fn draw_search_confirmed(
     frame: &mut Frame,
     query: &str,
     position: usize,

@@ -1410,6 +1410,316 @@ fn reader_narrow_pending_preview_truncates_without_panicking() {
     assert!(app.reader.is_some());
 }
 
+fn code_app(source: &str, name: &str) -> (tempfile::TempDir, App) {
+    let temp = tempfile::tempdir().expect("scratch directory");
+    let path = temp.path().join(name);
+    fs::write(&path, source).expect("write code");
+    let entry = Entry {
+        name: name.to_owned(),
+        path,
+        is_dir: false,
+        modified: Some(SystemTime::now()),
+        preview: None,
+        children: None,
+    };
+    let mut app = App::new(temp.path().to_path_buf(), vec![entry]);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    (temp, app)
+}
+
+#[test]
+fn code_search_prompt_renders_query_with_block_cursor() {
+    use ratatui::style::Modifier;
+
+    let (_temp, mut app) = code_app("let term = 1;\nlet other = term;\n", "main.py");
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+
+    let buffer = render_buffer(&mut app, 80, 24);
+    let help_row = 23;
+    let row = &buffer.content()[80 * help_row as usize..80 * (help_row as usize + 1)];
+    let help: String = row.iter().map(|cell| cell.symbol()).collect();
+    assert!(help.contains("/ term"), "{help}");
+    assert!(!help.contains("scroll"), "{help}");
+
+    let slash = row
+        .iter()
+        .position(|cell| cell.symbol() == "/")
+        .expect("prompt slash");
+    let cursor = row
+        .iter()
+        .skip(slash)
+        .find(|cell| cell.modifier.contains(Modifier::REVERSED))
+        .expect("block cursor");
+    assert_eq!(cursor.symbol(), " ");
+}
+
+#[test]
+fn code_search_confirmed_shows_counter_hints_and_clears() {
+    let (_temp, mut app) = code_app(
+        "let term = 1;\nlet other = term;\nlet third = term;\n",
+        "main.py",
+    );
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("1/3 · /term"), "{text}");
+    assert!(text.contains("n/N next/prev · esc clear"), "{text}");
+    assert!(!text.contains("scroll"), "{text}");
+
+    press(&mut app, KeyCode::Esc);
+    let text = render(&mut app, 80, 24);
+    assert!(!text.contains("/term"), "{text}");
+    assert!(text.contains("scroll"), "{text}");
+    assert!(app.code_view.is_some());
+
+    press(&mut app, KeyCode::Char('/'));
+    for character in "zzz".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("0/0 · /zzz"), "{text}");
+    assert!(text.contains("n/N next/prev · esc clear"), "{text}");
+}
+
+#[test]
+fn code_search_help_precedence_keeps_prompt_and_error_rules() {
+    let (_temp, mut app) = code_app("let term = 1;\nlet other = term;\n", "main.py");
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    app.error = Some("boom".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("! boom"), "{text}");
+    assert!(!text.contains("1/2 · /term"), "{text}");
+
+    app.error = None;
+    app.watcher_error = Some("watch failed".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("! watch failed"), "{text}");
+    assert!(!text.contains("1/2 · /term"), "{text}");
+
+    app.watcher_error = None;
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("1/2 · /term"), "{text}");
+
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Char('k'));
+    app.error = Some("late error".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("/ ok"), "{text}");
+    assert!(!text.contains("! late error"), "{text}");
+}
+
+#[test]
+fn code_search_narrow_and_zero_width_renders_without_panicking() {
+    let (_temp, mut app) = code_app("let searchable = 1;\n", "main.py");
+    app.update(Msg::Resize {
+        width: 10,
+        height: 6,
+    });
+    press(&mut app, KeyCode::Char('/'));
+    for character in "searchable".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    let text = render(&mut app, 10, 6);
+    assert!(text.contains('…'), "{text}");
+    let buffer = render_buffer(&mut app, 10, 6);
+    let help_row = 5;
+    let row = &buffer.content()[10 * help_row..10 * (help_row + 1)];
+    assert!(
+        row.iter()
+            .any(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED)),
+        "block cursor stays visible in narrow prompt"
+    );
+
+    press(&mut app, KeyCode::Enter);
+    let text = render(&mut app, 10, 6);
+    assert!(text.contains("1/1"), "{text}");
+
+    let _ = render_buffer(&mut app, 0, 0);
+    let _ = render(&mut app, 1, 1);
+    assert!(app.code_view.is_some());
+}
+
+#[test]
+fn code_search_highlights_current_and_other_matches_preserving_syntax_styles() {
+    use ratatui::style::Modifier;
+
+    let (_temp, mut app) = code_app("def term(term):\n    return term\n", "main.py");
+    let before = render_buffer(&mut app, 80, 24);
+    let before_row = before
+        .content()
+        .chunks(80)
+        .find(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("def term")
+        })
+        .expect("source row");
+    let before_text: String = before_row.iter().map(|cell| cell.symbol()).collect();
+    let def_index = before_text[..before_text.find("def").expect("def")]
+        .chars()
+        .count();
+    let keyword_style = before_row[def_index].clone();
+
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    let buffer = render_buffer(&mut app, 80, 24);
+    let row = buffer
+        .content()
+        .chunks(80)
+        .find(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("def term")
+        })
+        .expect("highlighted source row");
+    let row_text: String = row.iter().map(|cell| cell.symbol()).collect();
+    let first = row_text.find("term").expect("first match");
+    let first = row_text[..first].chars().count();
+    let second = row_text[first + 1..].find("term").expect("second match");
+    let second = first + 1 + row_text[first + 1..][..second].chars().count();
+
+    assert_eq!(row[first].fg, app.theme.accent);
+    assert!(row[first].modifier.contains(Modifier::BOLD));
+    assert!(row[first].modifier.contains(Modifier::REVERSED));
+
+    assert_eq!(row[second].fg, app.theme.accent);
+    assert!(!row[second].modifier.contains(Modifier::REVERSED));
+
+    let def = row_text.find("def").expect("def");
+    let def = row_text[..def].chars().count();
+    assert_eq!(row[def], keyword_style, "syntax style is preserved");
+}
+
+#[test]
+fn code_search_highlights_scrolled_rows_at_global_line_indices() {
+    use ratatui::style::Modifier;
+
+    let mut source = String::new();
+    for line in 0..40 {
+        if line == 30 {
+            source.push_str("let needle = 30;\n");
+        } else {
+            source.push_str(&format!("let line_{line} = {line};\n"));
+        }
+    }
+    let (_temp, mut app) = code_app(&source, "main.py");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 8,
+    });
+    press(&mut app, KeyCode::Char('/'));
+    for character in "needle".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    let buffer = render_buffer(&mut app, 80, 8);
+    let rows: Vec<(String, bool)> = buffer
+        .content()
+        .chunks(80)
+        .map(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            let reversed = row
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED));
+            (text, reversed)
+        })
+        .collect();
+    let match_rows: Vec<_> = rows
+        .iter()
+        .filter(|(text, _)| text.contains("let needle"))
+        .collect();
+    assert_eq!(match_rows.len(), 1, "{rows:?}");
+    assert!(match_rows[0].1, "current match is reversed: {rows:?}");
+    assert_eq!(
+        rows.iter().filter(|(_, reversed)| *reversed).count(),
+        1,
+        "only the current match row is reversed: {rows:?}"
+    );
+}
+
+#[test]
+fn code_search_survives_reload_and_resize() {
+    let temp = tempfile::tempdir().expect("scratch directory");
+    let path = temp.path().join("main.py");
+    fs::write(
+        &path,
+        "let term = 1;\nlet other = term;\nlet more = term;\n",
+    )
+    .expect("write code");
+    let entry = Entry {
+        name: "main.py".to_owned(),
+        path: path.clone(),
+        is_dir: false,
+        modified: Some(SystemTime::now()),
+        preview: None,
+        children: None,
+    };
+    let mut app = App::new(temp.path().to_path_buf(), vec![entry]);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('n'));
+    assert!(render(&mut app, 80, 24).contains("2/3 · /term"));
+
+    fs::write(
+        &path,
+        "let header = 0;\nlet term = 1;\nlet other = term;\nlet more = term;\n",
+    )
+    .expect("rewrite code");
+    let before = fs::metadata(&path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open for mtime");
+    file.set_modified(before + std::time::Duration::from_secs(2))
+        .expect("set mtime");
+    app.apply_note_changed(&path);
+
+    let text = render(&mut app, 60, 12);
+    assert!(text.contains("2/3 · /term"), "{text}");
+    assert!(text.contains("n/N next/prev · esc clear"), "{text}");
+    assert!(
+        app.code_view
+            .as_ref()
+            .is_some_and(|viewer| viewer.is_search_active())
+    );
+}
+
 #[test]
 fn reader_ambiguous_chooser_renders_candidates_overlay() {
     let temp = tempfile::tempdir().expect("temp dir");

@@ -54,7 +54,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if let Some(viewer) = app.code_view.as_ref() {
-        code::draw(frame, viewer, &app.theme, error.as_deref(), frame.area());
+        let search_view = app.code_search_view();
+        code::draw(
+            frame,
+            viewer,
+            &app.theme,
+            error.as_deref(),
+            search_view.as_ref(),
+            frame.area(),
+        );
         return;
     }
 
