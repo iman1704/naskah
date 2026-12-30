@@ -78,7 +78,7 @@ fn draw_reader(terminal: &mut Terminal<TestBackend>, reader: &mut Reader, theme:
     terminal
         .draw(|frame| {
             let area = frame.area();
-            ui::reader::draw(frame, reader, theme, None, &link_view, area);
+            ui::reader::draw(frame, reader, theme, None, &link_view, None, area);
         })
         .expect("draw reader");
 }

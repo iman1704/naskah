@@ -38,6 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let link_view = app.reader_link_view();
+    let search_view = app.reader_search_view();
     let error = app.error.clone().or_else(|| app.watcher_error.clone());
     if let Some(reader) = app.reader.as_mut() {
         reader::draw(
@@ -46,6 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.theme,
             error.as_deref(),
             &link_view,
+            search_view.as_ref(),
             frame.area(),
         );
         return;

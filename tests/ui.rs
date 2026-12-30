@@ -344,6 +344,231 @@ fn reader_help_row_shows_watch_and_editor_errors() {
 }
 
 #[test]
+fn reader_search_prompt_renders_query_with_block_cursor() {
+    use ratatui::style::Modifier;
+
+    let (_temp, mut app) = reader_app("# Title\n\nterm here term there\n");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+
+    let buffer = render_buffer(&mut app, 80, 24);
+    let help_row = 23;
+    let row = &buffer.content()[80 * help_row as usize..80 * (help_row as usize + 1)];
+    let help: String = row.iter().map(|cell| cell.symbol()).collect();
+    assert!(help.contains("/ term"), "{help}");
+    assert!(!help.contains("scroll"), "{help}");
+
+    let slash = row
+        .iter()
+        .position(|cell| cell.symbol() == "/")
+        .expect("prompt slash");
+    let cursor = row
+        .iter()
+        .skip(slash)
+        .find(|cell| cell.modifier.contains(Modifier::REVERSED))
+        .expect("block cursor");
+    assert_eq!(cursor.symbol(), " ");
+}
+
+#[test]
+fn reader_search_confirmed_shows_counter_hints_and_clears() {
+    let (_temp, mut app) = reader_app("# Title\n\nterm here term there term\n");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("1/3 · /term"), "{text}");
+    assert!(text.contains("n/N next/prev · esc clear"), "{text}");
+    assert!(!text.contains("scroll"), "{text}");
+
+    press(&mut app, KeyCode::Esc);
+    let text = render(&mut app, 80, 24);
+    assert!(!text.contains("/term"), "{text}");
+    assert!(text.contains("scroll"), "{text}");
+    assert!(app.reader.is_some());
+
+    press(&mut app, KeyCode::Char('/'));
+    for character in "zzz".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("0/0 · /zzz"), "{text}");
+    assert!(text.contains("n/N next/prev · esc clear"), "{text}");
+}
+
+#[test]
+fn reader_search_help_precedence_keeps_prompt_and_error_rules() {
+    let (_temp, mut app) = reader_app("# Title\n\nterm here term\n");
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    for character in "term".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    press(&mut app, KeyCode::Enter);
+
+    app.error = Some("boom".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("! boom"), "{text}");
+    assert!(!text.contains("1/2 · /term"), "{text}");
+
+    app.error = None;
+    app.watcher_error = Some("watch failed".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("! watch failed"), "{text}");
+    assert!(!text.contains("1/2 · /term"), "{text}");
+
+    app.watcher_error = None;
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("1/2 · /term"), "{text}");
+
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('o'));
+    press(&mut app, KeyCode::Char('k'));
+    app.error = Some("late error".to_owned());
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("/ ok"), "{text}");
+    assert!(!text.contains("! late error"), "{text}");
+}
+
+#[test]
+fn reader_search_narrow_and_zero_width_renders_without_panicking() {
+    let (_temp, mut app) = reader_app("# Title\n\nsearchable text here\n");
+    app.update(Msg::Resize {
+        width: 10,
+        height: 6,
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    for character in "searchable".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    let text = render(&mut app, 10, 6);
+    assert!(text.contains('…'), "{text}");
+
+    press(&mut app, KeyCode::Enter);
+    let text = render(&mut app, 10, 6);
+    assert!(text.contains("1/1"), "{text}");
+
+    let _ = render_buffer(&mut app, 0, 0);
+    let _ = render(&mut app, 1, 1);
+    assert!(app.reader.is_some());
+}
+
+#[test]
+fn reader_search_switches_image_notes_to_highlighted_text_and_restores() {
+    use naskah::reader::{ImagePicker, ImageProtocol};
+    use ratatui::style::Modifier;
+
+    let temp = tempfile::tempdir().expect("scratch directory");
+    let picture = image::RgbImage::from_fn(20, 40, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+    });
+    picture
+        .save(temp.path().join("tall.png"))
+        .expect("write png");
+    let path = temp.path().join("note.md");
+    fs::write(
+        &path,
+        "# Heading\n\nvisible before targetword after\n\n![Tall image](tall.png)\n",
+    )
+    .expect("write note");
+    let entry = Entry {
+        name: "note.md".to_owned(),
+        path: path.clone(),
+        is_dir: false,
+        modified: Some(SystemTime::now()),
+        preview: None,
+        children: None,
+    };
+    let mut app = App::new(temp.path().to_path_buf(), vec![entry]);
+    let mut picker = ImagePicker::halfblocks();
+    picker.set_protocol_type(ImageProtocol::Kitty);
+    app.image_picker = Some(picker);
+    app.update(Msg::Resize {
+        width: 80,
+        height: 24,
+    });
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.reader
+            .as_ref()
+            .is_some_and(|reader| reader.has_images())
+    );
+
+    press(&mut app, KeyCode::Char('/'));
+    for character in "targetword".chars() {
+        press(&mut app, KeyCode::Char(character));
+    }
+    let buffer = render_buffer(&mut app, 80, 24);
+    let row = buffer
+        .content()
+        .chunks(80)
+        .find(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("targetword")
+        })
+        .expect("targetword row");
+    let row_text: String = row.iter().map(|cell| cell.symbol()).collect();
+    let start = row_text[..row_text.find("targetword").expect("match")]
+        .chars()
+        .count();
+    let cell = &row[start];
+    assert_eq!(cell.fg, app.theme.accent);
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    assert!(cell.modifier.contains(Modifier::REVERSED));
+
+    press(&mut app, KeyCode::Esc);
+    let buffer = render_buffer(&mut app, 80, 24);
+    assert!(!app.reader.as_ref().expect("reader").is_search_active());
+    assert!(
+        app.reader
+            .as_ref()
+            .is_some_and(|reader| reader.has_images())
+    );
+    let cleared_row = buffer
+        .content()
+        .chunks(80)
+        .find(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("targetword")
+        })
+        .expect("restored targetword row");
+    let cleared_text: String = cleared_row.iter().map(|cell| cell.symbol()).collect();
+    let cleared_start = cleared_text[..cleared_text.find("targetword").expect("match")]
+        .chars()
+        .count();
+    assert!(
+        !cleared_row[cleared_start]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+}
+
+#[test]
 fn scrolled_reader_shows_the_end_of_the_note() {
     let markdown = (0..60)
         .map(|index| format!("Paragraph {index:02}"))

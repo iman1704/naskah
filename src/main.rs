@@ -439,6 +439,22 @@ fn paint_zellij_images(app: &mut App) -> Result<(), Error> {
     let Some(reader) = app.reader.as_mut() else {
         return Ok(());
     };
+    if reader.is_search_active() {
+        // The search view draws highlighted text without image spacers.
+        // Free any images from the previous frame so they do not stay on top
+        // of it, and keep the painter ready to retransmit after search clears.
+        if !app.zellij_ids.is_empty() {
+            let mut stdout = io::stdout();
+            if let Some(painter) = reader.zellij_images() {
+                painter.clear(&mut stdout)?;
+            } else {
+                zellij_images::delete_images(&mut stdout, &app.zellij_ids)?;
+            }
+            stdout.flush()?;
+            app.zellij_ids.clear();
+        }
+        return Ok(());
+    }
     let scroll = reader.scroll();
     let Some(painter) = reader.zellij_images() else {
         return Ok(());
