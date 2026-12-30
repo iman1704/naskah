@@ -1,13 +1,14 @@
-//! In-note reader search: case-insensitive literal matching over rendered text.
+//! Shared in-file search: case-insensitive literal matching over rendered lines.
 //!
 //! The search owns the query, editing flag, ordered matches (rendered line
 //! index plus byte range in the concatenated line text), the current match,
-//! and the live-typing scroll anchor. The reader applies scrolling and calls
-//! `recompute` after reflow or reload; highlighting is left to the UI.
+//! and the live-typing scroll anchor. Readers and code viewers wrap the shared
+//! state, apply scrolling, and call `recompute` after reflow or reload;
+//! highlighting is left to the UI.
 
 use ratatui::text::{Line, Text};
 
-/// One literal match in the rendered reader text.
+/// One literal match in rendered text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchRange {
     /// Rendered line index.
@@ -41,9 +42,11 @@ pub(crate) struct SearchSnapshot {
     previous_line: Option<usize>,
 }
 
-/// Search state for the open reader.
+/// Shared search state over rendered lines.
+///
+/// Readers and code viewers wrap this state and own their scroll integration.
 #[derive(Debug, Default)]
-pub struct ReaderSearch {
+pub(crate) struct SearchState {
     query: String,
     editing: bool,
     matches: Vec<MatchRange>,
@@ -52,50 +55,41 @@ pub struct ReaderSearch {
     anchor: usize,
 }
 
-impl ReaderSearch {
-    /// Query text, verbatim (not trimmed).
-    pub fn query(&self) -> &str {
+impl SearchState {
+    pub(crate) fn query(&self) -> &str {
         &self.query
     }
 
-    /// Whether the query prompt is currently being edited.
-    pub fn editing(&self) -> bool {
+    pub(crate) fn editing(&self) -> bool {
         self.editing
     }
 
-    /// Whether a search is editing or has a non-empty confirmed query.
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.editing || !self.query.is_empty()
     }
 
-    /// All matches in document order.
-    pub fn matches(&self) -> &[MatchRange] {
+    pub(crate) fn matches(&self) -> &[MatchRange] {
         &self.matches
     }
 
-    /// Zero-based index of the current match, if any.
-    pub fn current_index(&self) -> Option<usize> {
+    pub(crate) fn current_index(&self) -> Option<usize> {
         self.current
     }
 
-    /// Current match, if any.
-    pub fn current_match(&self) -> Option<MatchRange> {
+    pub(crate) fn current_match(&self) -> Option<MatchRange> {
         self.current
             .and_then(|index| self.matches.get(index).copied())
     }
 
-    /// One-based position of the current match, or zero when there is none.
-    pub fn position(&self) -> usize {
+    pub(crate) fn position(&self) -> usize {
         self.current.map_or(0, |index| index + 1)
     }
 
-    /// Total number of matches.
-    pub fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.matches.len()
     }
 
-    /// Highlight ranges on `line`, each marked if it is the current match.
-    pub fn highlights(&self, line: usize) -> Vec<HighlightRange> {
+    pub(crate) fn highlights(&self, line: usize) -> Vec<HighlightRange> {
         let start = self.matches.partition_point(|range| range.line < line);
         let end = self.matches.partition_point(|range| range.line <= line);
         self.matches[start..end]
@@ -109,14 +103,12 @@ impl ReaderSearch {
             .collect()
     }
 
-    /// Open the query prompt, clearing any prior search state.
     pub(crate) fn begin(&mut self, anchor_line: usize) {
         self.clear();
         self.editing = true;
         self.anchor = anchor_line;
     }
 
-    /// Reset all search state.
     pub(crate) fn clear(&mut self) {
         self.query.clear();
         self.editing = false;
@@ -125,19 +117,17 @@ impl ReaderSearch {
         self.anchor = 0;
     }
 
-    /// Replace the query and recompute matches, selecting closest to the anchor.
-    pub(crate) fn update_query(&mut self, query: &str, content: &Text<'_>) {
+    pub(crate) fn update_query(&mut self, query: &str, lines: &[Line<'_>]) {
         self.query = query.to_owned();
         if query.is_empty() {
             self.matches.clear();
             self.current = None;
             return;
         }
-        self.matches = find_matches(content, query);
+        self.matches = find_matches_in_lines(lines, query);
         self.current = select_closest_from(&self.matches, self.anchor);
     }
 
-    /// Confirm the query; an empty query clears the search.
     pub(crate) fn confirm(&mut self) {
         if self.query.is_empty() {
             self.clear();
@@ -146,12 +136,10 @@ impl ReaderSearch {
         }
     }
 
-    /// Cancel editing and clear the search.
     pub(crate) fn cancel(&mut self) {
         self.clear();
     }
 
-    /// Advance to the next match with wrap-around.
     pub(crate) fn next(&mut self) -> bool {
         let Some(current) = next_index(&self.matches, self.current, true) else {
             return false;
@@ -160,7 +148,6 @@ impl ReaderSearch {
         true
     }
 
-    /// Move to the previous match with wrap-around.
     pub(crate) fn previous(&mut self) -> bool {
         let Some(current) = next_index(&self.matches, self.current, false) else {
             return false;
@@ -169,31 +156,27 @@ impl ReaderSearch {
         true
     }
 
-    /// Capture what is needed to re-select the current match before the
-    /// rendered content is replaced.
-    pub(crate) fn snapshot(&self, content: &Text<'_>) -> SearchSnapshot {
-        let identity = self.current_identity(content);
+    pub(crate) fn snapshot(&self, lines: &[Line<'_>]) -> SearchSnapshot {
+        let identity = self.current_identity(lines);
         SearchSnapshot {
             identity,
             previous_line: self.current_match().map(|range| range.line),
         }
     }
 
-    /// Recompute matches for new content, preserving the current match when
-    /// possible or reselecting closest to its previous line.
-    pub(crate) fn recompute(&mut self, content: &Text<'_>, snapshot: SearchSnapshot) {
+    pub(crate) fn recompute(&mut self, lines: &[Line<'_>], snapshot: SearchSnapshot) {
         if self.query.is_empty() {
             self.matches.clear();
             self.current = None;
             return;
         }
-        self.matches = find_matches(content, &self.query);
+        self.matches = find_matches_in_lines(lines, &self.query);
         if self.matches.is_empty() {
             self.current = None;
             return;
         }
         if let Some(identity) = snapshot.identity.as_ref()
-            && let Some(index) = find_identity(&self.matches, content, identity)
+            && let Some(index) = find_identity(&self.matches, lines, identity)
         {
             self.current = Some(index);
             return;
@@ -202,10 +185,10 @@ impl ReaderSearch {
         self.current = select_closest_from(&self.matches, anchor);
     }
 
-    fn current_identity(&self, content: &Text<'_>) -> Option<MatchIdentity> {
+    fn current_identity(&self, lines: &[Line<'_>]) -> Option<MatchIdentity> {
         let index = self.current?;
         let range = self.matches.get(index)?;
-        let line = content.lines.get(range.line)?;
+        let line = lines.get(range.line)?;
         let occurrence = self.matches[..index]
             .iter()
             .filter(|candidate| candidate.line == range.line)
@@ -217,14 +200,119 @@ impl ReaderSearch {
     }
 }
 
+/// Search state for the open reader.
+#[derive(Debug, Default)]
+pub struct ReaderSearch {
+    state: SearchState,
+}
+
+impl ReaderSearch {
+    /// Query text, verbatim (not trimmed).
+    pub fn query(&self) -> &str {
+        self.state.query()
+    }
+
+    /// Whether the query prompt is currently being edited.
+    pub fn editing(&self) -> bool {
+        self.state.editing()
+    }
+
+    /// Whether a search is editing or has a non-empty confirmed query.
+    pub fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
+    /// All matches in document order.
+    pub fn matches(&self) -> &[MatchRange] {
+        self.state.matches()
+    }
+
+    /// Zero-based index of the current match, if any.
+    pub fn current_index(&self) -> Option<usize> {
+        self.state.current_index()
+    }
+
+    /// Current match, if any.
+    pub fn current_match(&self) -> Option<MatchRange> {
+        self.state.current_match()
+    }
+
+    /// One-based position of the current match, or zero when there is none.
+    pub fn position(&self) -> usize {
+        self.state.position()
+    }
+
+    /// Total number of matches.
+    pub fn total(&self) -> usize {
+        self.state.total()
+    }
+
+    /// Highlight ranges on `line`, each marked if it is the current match.
+    pub fn highlights(&self, line: usize) -> Vec<HighlightRange> {
+        self.state.highlights(line)
+    }
+
+    /// Open the query prompt, clearing any prior search state.
+    pub(crate) fn begin(&mut self, anchor_line: usize) {
+        self.state.begin(anchor_line);
+    }
+
+    /// Reset all search state.
+    pub(crate) fn clear(&mut self) {
+        self.state.clear();
+    }
+
+    /// Replace the query and recompute matches, selecting closest to the anchor.
+    pub(crate) fn update_query(&mut self, query: &str, content: &Text<'_>) {
+        self.state.update_query(query, &content.lines);
+    }
+
+    /// Confirm the query; an empty query clears the search.
+    pub(crate) fn confirm(&mut self) {
+        self.state.confirm();
+    }
+
+    /// Cancel editing and clear the search.
+    pub(crate) fn cancel(&mut self) {
+        self.state.cancel();
+    }
+
+    /// Advance to the next match with wrap-around.
+    pub(crate) fn next(&mut self) -> bool {
+        self.state.next()
+    }
+
+    /// Move to the previous match with wrap-around.
+    pub(crate) fn previous(&mut self) -> bool {
+        self.state.previous()
+    }
+
+    /// Capture what is needed to re-select the current match before the
+    /// rendered content is replaced.
+    pub(crate) fn snapshot(&self, content: &Text<'_>) -> SearchSnapshot {
+        self.state.snapshot(&content.lines)
+    }
+
+    /// Recompute matches for new content, preserving the current match when
+    /// possible or reselecting closest to its previous line.
+    pub(crate) fn recompute(&mut self, content: &Text<'_>, snapshot: SearchSnapshot) {
+        self.state.recompute(&content.lines, snapshot);
+    }
+}
+
 /// Find all non-overlapping literal matches in document order.
 pub fn find_matches(content: &Text<'_>, query: &str) -> Vec<MatchRange> {
+    find_matches_in_lines(&content.lines, query)
+}
+
+/// Find matches over any rendered line slice, including syntax-highlighted code.
+pub(crate) fn find_matches_in_lines(lines: &[Line<'_>], query: &str) -> Vec<MatchRange> {
     let query_chars: Vec<char> = query.chars().collect();
     if query_chars.is_empty() {
         return Vec::new();
     }
     let mut matches = Vec::new();
-    for (line_index, line) in content.lines.iter().enumerate() {
+    for (line_index, line) in lines.iter().enumerate() {
         let text = line_string(line);
         for (start, end) in find_in_line(&text, &query_chars) {
             matches.push(MatchRange {
@@ -297,10 +385,10 @@ fn next_index(matches: &[MatchRange], current: Option<usize>, forward: bool) -> 
 
 fn find_identity(
     matches: &[MatchRange],
-    content: &Text<'_>,
+    lines: &[Line<'_>],
     identity: &MatchIdentity,
 ) -> Option<usize> {
-    for (line_index, line) in content.lines.iter().enumerate() {
+    for (line_index, line) in lines.iter().enumerate() {
         if line_string(line) != identity.line_text {
             continue;
         }

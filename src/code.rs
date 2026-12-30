@@ -1,5 +1,5 @@
 //! Read-only code and text viewer: capped UTF-8 reads, syntax highlighting,
-//! and scroll state.
+//! in-file search, and scroll state.
 //!
 //! Files are read synchronously when opened. Anything that is not regular
 //! readable UTF-8 text, or exceeds the byte or line cap, is rejected with a
@@ -21,6 +21,7 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 use thiserror::Error;
 use unicode_width::UnicodeWidthChar;
 
+use crate::reader_search::{HighlightRange, MatchRange, SearchSnapshot, SearchState};
 use crate::ui::theme::Theme;
 
 /// Rows reserved for the viewer header, footer rule, and help row.
@@ -87,6 +88,96 @@ pub struct CodeViewer {
     render_theme: SyntectTheme,
     viewport: usize,
     scroll: usize,
+    search: CodeSearch,
+}
+
+/// In-file search state over the code viewer's rendered lines.
+#[derive(Debug, Default)]
+pub struct CodeSearch {
+    state: SearchState,
+}
+
+impl CodeSearch {
+    /// Query text, verbatim (not trimmed).
+    pub fn query(&self) -> &str {
+        self.state.query()
+    }
+
+    /// Whether the query prompt is currently being edited.
+    pub fn editing(&self) -> bool {
+        self.state.editing()
+    }
+
+    /// Whether a search is editing or has a non-empty confirmed query.
+    pub fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
+    /// All matches in document order.
+    pub fn matches(&self) -> &[MatchRange] {
+        self.state.matches()
+    }
+
+    /// Zero-based index of the current match, if any.
+    pub fn current_index(&self) -> Option<usize> {
+        self.state.current_index()
+    }
+
+    /// Current match, if any.
+    pub fn current_match(&self) -> Option<MatchRange> {
+        self.state.current_match()
+    }
+
+    /// One-based position of the current match, or zero when there is none.
+    pub fn position(&self) -> usize {
+        self.state.position()
+    }
+
+    /// Total number of matches.
+    pub fn total(&self) -> usize {
+        self.state.total()
+    }
+
+    /// Highlight ranges on `line`, each marked if it is the current match.
+    pub fn highlights(&self, line: usize) -> Vec<HighlightRange> {
+        self.state.highlights(line)
+    }
+
+    fn begin(&mut self, anchor_line: usize) {
+        self.state.begin(anchor_line);
+    }
+
+    fn clear(&mut self) {
+        self.state.clear();
+    }
+
+    fn update_query(&mut self, query: &str, lines: &[Line<'_>]) {
+        self.state.update_query(query, lines);
+    }
+
+    fn confirm(&mut self) {
+        self.state.confirm();
+    }
+
+    fn cancel(&mut self) {
+        self.state.cancel();
+    }
+
+    fn next(&mut self) -> bool {
+        self.state.next()
+    }
+
+    fn previous(&mut self) -> bool {
+        self.state.previous()
+    }
+
+    fn snapshot(&self, lines: &[Line<'_>]) -> SearchSnapshot {
+        self.state.snapshot(lines)
+    }
+
+    fn recompute(&mut self, lines: &[Line<'_>], snapshot: SearchSnapshot) {
+        self.state.recompute(lines, snapshot);
+    }
 }
 
 impl std::fmt::Debug for CodeViewer {
@@ -286,6 +377,7 @@ impl CodeViewer {
             render_theme,
             viewport,
             scroll: 0,
+            search: CodeSearch::default(),
         })
     }
 
@@ -341,16 +433,19 @@ impl CodeViewer {
         self.reload().map(|()| true)
     }
 
-    /// Re-read the file from disk, keeping the scroll offset clamped to the
-    /// new content.
+    /// Re-read the file from disk, clamping the scroll offset to the new
+    /// content and recomputing active search matches without moving the
+    /// viewport.
     ///
-    /// On error the previous content stays in place and the error is
-    /// returned to the caller.
+    /// On error the previous content and search state stay in place and the
+    /// error is returned to the caller.
     pub fn reload(&mut self) -> Result<(), CodeError> {
         let loaded = load_text(&self.path)?;
         let lines = highlight(&loaded.lines, self.syntax, &self.render_theme);
+        let search_snapshot = self.search.snapshot(&self.lines);
         self.lines = lines;
         self.stamp = loaded.stamp;
+        self.search.recompute(&self.lines, search_snapshot);
         self.clamp();
         Ok(())
     }
@@ -383,6 +478,109 @@ impl CodeViewer {
     /// Jump to a specific line, clamped to the scrollable range.
     pub fn scroll_to(&mut self, scroll: usize) {
         self.scroll = scroll.min(self.max_scroll());
+    }
+
+    /// In-file search state over the rendered code lines.
+    pub fn search(&self) -> &CodeSearch {
+        &self.search
+    }
+
+    /// Open the search prompt, clearing any prior search and anchoring live
+    /// selection at the current scroll line.
+    pub fn start_search(&mut self) {
+        self.search.begin(self.scroll);
+    }
+
+    /// Clear all search state without moving the scroll position.
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+    }
+
+    /// Replace the live query, recomputing matches and scrolling the current
+    /// match into view. An empty query clears matches without scrolling.
+    pub fn update_search_query(&mut self, query: &str) {
+        self.search.update_query(query, &self.lines);
+        if !query.is_empty() {
+            self.scroll_to_current_match();
+        }
+    }
+
+    /// Confirm the query and leave editing; an empty query clears the search.
+    pub fn confirm_search(&mut self) {
+        self.search.confirm();
+    }
+
+    /// Cancel the query prompt and clear the search.
+    pub fn cancel_search(&mut self) {
+        self.search.cancel();
+    }
+
+    /// Whether search is editing or has a non-empty confirmed query.
+    pub fn is_search_active(&self) -> bool {
+        self.search.is_active()
+    }
+
+    /// Whether the search query prompt is being edited.
+    pub fn is_search_editing(&self) -> bool {
+        self.search.editing()
+    }
+
+    /// The search query, verbatim.
+    pub fn search_query(&self) -> &str {
+        self.search.query()
+    }
+
+    /// All search matches in document order.
+    pub fn search_matches(&self) -> &[MatchRange] {
+        self.search.matches()
+    }
+
+    /// One-based current match position, or zero when there is no match.
+    pub fn search_current_position(&self) -> usize {
+        self.search.position()
+    }
+
+    /// Total number of search matches.
+    pub fn search_total(&self) -> usize {
+        self.search.total()
+    }
+
+    /// Highlight ranges on `line` with whether each is the current match.
+    pub fn search_highlights(&self, line: usize) -> Vec<HighlightRange> {
+        self.search.highlights(line)
+    }
+
+    /// Move to the next match with wrap-around and scroll it into view.
+    pub fn next_match(&mut self) -> bool {
+        if !self.search.next() {
+            return false;
+        }
+        self.scroll_to_current_match();
+        true
+    }
+
+    /// Move to the previous match with wrap-around and scroll it into view.
+    pub fn previous_match(&mut self) -> bool {
+        if !self.search.previous() {
+            return false;
+        }
+        self.scroll_to_current_match();
+        true
+    }
+
+    /// Scroll the minimum amount needed to bring the current match into view.
+    fn scroll_to_current_match(&mut self) {
+        let Some(range) = self.search.current_match() else {
+            return;
+        };
+        let line = range.line;
+        let max = self.max_scroll();
+        if line < self.scroll || self.viewport == 0 {
+            self.scroll = line.min(max);
+        } else if line >= self.scroll.saturating_add(self.viewport) {
+            self.scroll = (line + 1 - self.viewport).min(max);
+        }
+        self.clamp();
     }
 
     fn clamp(&mut self) {
@@ -473,7 +671,7 @@ mod tests {
         let path = temp.path().join("main.rs");
         fs::write(&path, "fn main() {\n    let value: u32 = 42;\n}\n").expect("write rust");
 
-        let viewer = CodeViewer::open(&path, 10, &Theme::default()).expect("open rust");
+        let mut viewer = CodeViewer::open(&path, 10, &Theme::default()).expect("open rust");
         let lines = viewer.lines();
         assert_eq!(lines.len(), 3);
         let colors: std::collections::HashSet<_> = lines
@@ -484,6 +682,17 @@ mod tests {
         assert!(
             colors.len() > 1,
             "expected syntax highlighting to use multiple colors, got {colors:?}"
+        );
+
+        viewer.start_search();
+        viewer.update_search_query("LET VALUE");
+        assert_eq!(
+            viewer.search_matches(),
+            &[MatchRange {
+                line: 1,
+                start: 4,
+                end: 13,
+            }]
         );
     }
 
@@ -586,5 +795,237 @@ mod tests {
 
         assert!(matches!(result, Err(CodeError::NotText { .. })));
         assert_eq!(viewer.lines()[0].spans[0].content, "good text");
+    }
+
+    #[test]
+    fn code_search_selects_scrolls_highlights_and_wraps() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("search.txt");
+        let content = (0..20)
+            .map(|line| {
+                if matches!(line, 2 | 10 | 18) {
+                    format!("Needle {line}\n")
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect::<String>();
+        fs::write(&path, content).expect("write text");
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+        viewer.scroll_to(3);
+
+        viewer.start_search();
+        assert!(viewer.is_search_active());
+        assert!(viewer.is_search_editing());
+        assert_eq!(viewer.search_query(), "");
+        assert_eq!(viewer.scroll(), 3);
+
+        viewer.update_search_query("needle");
+        assert_eq!(
+            viewer.search_matches(),
+            &[
+                MatchRange {
+                    line: 2,
+                    start: 0,
+                    end: 6,
+                },
+                MatchRange {
+                    line: 10,
+                    start: 0,
+                    end: 6,
+                },
+                MatchRange {
+                    line: 18,
+                    start: 0,
+                    end: 6,
+                },
+            ]
+        );
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.search_total(), 3);
+        assert_eq!(viewer.search().current_match().expect("current").line, 10);
+        assert_eq!(viewer.scroll(), 6);
+        assert_eq!(
+            viewer.search_highlights(10),
+            vec![HighlightRange {
+                start: 0,
+                end: 6,
+                current: true,
+            }]
+        );
+        assert_eq!(
+            viewer.search_highlights(2),
+            vec![HighlightRange {
+                start: 0,
+                end: 6,
+                current: false,
+            }]
+        );
+
+        viewer.confirm_search();
+        assert!(viewer.is_search_active());
+        assert!(!viewer.is_search_editing());
+        assert!(viewer.next_match());
+        assert_eq!(viewer.search_current_position(), 3);
+        assert_eq!(viewer.scroll(), 14);
+        assert!(viewer.next_match());
+        assert_eq!(viewer.search_current_position(), 1);
+        assert_eq!(viewer.scroll(), 2);
+        assert!(viewer.previous_match());
+        assert_eq!(viewer.search_current_position(), 3);
+        assert_eq!(viewer.scroll(), 14);
+
+        viewer.clear_search();
+        assert!(!viewer.is_search_active());
+        assert_eq!(viewer.search_query(), "");
+        assert_eq!(viewer.search_total(), 0);
+        assert_eq!(viewer.search_current_position(), 0);
+        assert!(viewer.search_highlights(18).is_empty());
+        assert_eq!(viewer.scroll(), 14);
+    }
+
+    #[test]
+    fn code_search_empty_verbatim_and_missing_queries_do_not_scroll() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("search.txt");
+        fs::write(&path, "Needle\nother\n").expect("write text");
+        let mut viewer = CodeViewer::open(&path, 1, &Theme::default()).expect("open");
+        viewer.scroll_to(1);
+
+        viewer.start_search();
+        viewer.update_search_query("Needle ");
+        assert_eq!(viewer.search_query(), "Needle ");
+        assert_eq!(viewer.search_total(), 0);
+        assert_eq!(viewer.search_current_position(), 0);
+        assert_eq!(viewer.scroll(), 1);
+        assert!(!viewer.next_match());
+        assert!(!viewer.previous_match());
+
+        viewer.update_search_query("");
+        assert!(viewer.is_search_active());
+        assert!(viewer.is_search_editing());
+        assert_eq!(viewer.search_total(), 0);
+        assert_eq!(viewer.scroll(), 1);
+        viewer.confirm_search();
+        assert!(!viewer.is_search_active());
+        assert!(!viewer.is_search_editing());
+
+        viewer.start_search();
+        viewer.update_search_query("missing");
+        viewer.cancel_search();
+        assert!(!viewer.is_search_active());
+        assert_eq!(viewer.search_query(), "");
+        assert_eq!(viewer.search_total(), 0);
+        assert_eq!(viewer.scroll(), 1);
+    }
+
+    #[test]
+    fn code_search_successful_reload_preserves_identity_and_failed_reload_keeps_state() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("search.txt");
+        let original = "zero needle needle\none\ntwo needle\nthree\nfour needle\n";
+        fs::write(&path, original).expect("write text");
+        let mut viewer = CodeViewer::open(&path, 2, &Theme::default()).expect("open");
+        viewer.start_search();
+        viewer.update_search_query("needle");
+        assert!(viewer.next_match());
+        viewer.confirm_search();
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.search().current_match().expect("current").line, 0);
+        viewer.scroll_to(4);
+
+        fs::write(&path, format!("new first\n{original}")).expect("insert line");
+        viewer.reload().expect("reload");
+        assert_eq!(viewer.search_total(), 4);
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(
+            viewer.search().current_match().expect("current"),
+            MatchRange {
+                line: 1,
+                start: 12,
+                end: 18,
+            }
+        );
+        assert_eq!(viewer.scroll(), 3);
+
+        fs::write(&path, original).expect("remove inserted line");
+        assert!(viewer.reload_if_changed().expect("reload changed"));
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.search().current_match().expect("current").line, 0);
+        assert_eq!(viewer.scroll(), 3);
+
+        let old_lines = viewer.lines().to_vec();
+        let old_matches = viewer.search_matches().to_vec();
+        let old_current = viewer.search().current_match();
+        let old_scroll = viewer.scroll();
+        fs::write(&path, [0xff, 0xfe]).expect("corrupt");
+        assert!(viewer.reload().is_err());
+        assert_eq!(viewer.lines(), old_lines);
+        assert_eq!(viewer.search_matches(), old_matches);
+        assert_eq!(viewer.search().current_match(), old_current);
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.search_query(), "needle");
+        assert!(viewer.is_search_active());
+        assert_eq!(viewer.scroll(), old_scroll);
+    }
+
+    #[test]
+    fn code_search_reload_falls_back_to_the_previous_line() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("search.txt");
+        fs::write(&path, "zero\none\nold needle\nthree\n").expect("write text");
+        let mut viewer = CodeViewer::open(&path, 2, &Theme::default()).expect("open");
+        viewer.start_search();
+        viewer.update_search_query("needle");
+        viewer.confirm_search();
+        assert_eq!(viewer.search().current_match().expect("current").line, 2);
+
+        fs::write(
+            &path,
+            "new zero\nnew needle one\nnew two\nnew needle three\n",
+        )
+        .expect("replace text");
+        viewer.reload().expect("reload");
+
+        assert_eq!(viewer.search_total(), 2);
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.search().current_match().expect("current").line, 3);
+        assert_eq!(viewer.scroll(), 1);
+    }
+
+    #[test]
+    fn code_search_resize_keeps_matches_and_current_and_clamps_scroll() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("search.txt");
+        let content = (0..20)
+            .map(|line| {
+                if matches!(line, 2 | 10 | 18) {
+                    format!("needle {line}\n")
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect::<String>();
+        fs::write(&path, content).expect("write text");
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+        viewer.scroll_to(3);
+        viewer.start_search();
+        viewer.update_search_query("needle");
+        viewer.confirm_search();
+        let matches = viewer.search_matches().to_vec();
+        let current = viewer.search().current_match();
+        assert_eq!(viewer.scroll(), 6);
+
+        viewer.resize(80, 2);
+        assert_eq!(viewer.search_matches(), matches);
+        assert_eq!(viewer.search().current_match(), current);
+        assert_eq!(viewer.search_current_position(), 2);
+        assert_eq!(viewer.scroll(), 6);
+
+        viewer.resize(80, 20);
+        assert_eq!(viewer.search_matches(), matches);
+        assert_eq!(viewer.search().current_match(), current);
+        assert_eq!(viewer.scroll(), 0);
+        assert_eq!(viewer.scroll(), viewer.max_scroll());
     }
 }
