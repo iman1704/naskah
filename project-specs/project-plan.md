@@ -216,7 +216,7 @@ List of ideas. Not in any order of importance.
 
 - Search, see [search](search.md) for the full spec:
   - `/` from the browser opens a live, full-screen, vault-wide search (titles, paths, headings, front-matter `description`, body text, plus filenames of allowed code files), one row per result, ranked by a weighted field score. Snapshot scanned on open; no reader find in the MVP.
-  - Inline (in-note) find in the reader is deferred.
+  - Inline (in-note) find in the reader, see [reader-search](reader-search.md): `/` opens a live case-insensitive substring search over the rendered reader text with highlighted matches, `Enter` confirms, `n`/`N` cycle matches, and `Esc` clears before closing.
 
 - Code reading, see [code-reading](code-reading.md) for the full spec:
   - Read-only viewer for programming-language, config-format, and plain-text files listed beside Markdown notes in the browser's `FILES` section; when no code files are visible, the section is `NOTES`. The code-file glyph/icon is to be decided during development, and editing stays with the external editor (`e`). Parallel viewer beside the markdown reader — the markdown rendering pipeline and link index stay markdown-only, while search additionally lists allowed code files by filename only (no body text). Highlighting reuses the existing `syntect` dependency and `[syntax]` theme tokens (no new theme keys or dependencies); file visibility is configurable and markdown-only by default.
