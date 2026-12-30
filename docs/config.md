@@ -4,7 +4,7 @@ Source: `src/config.rs`
 
 ## Purpose
 
-Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, whether remote images may be fetched, link settings, `.gitignore` filtering, code file visibility, and the color theme.
+Loads Naskah's TOML configuration and resolves the settings the app needs at startup: the notes directory, the external editor command, whether remote images may be fetched, link settings, `.gitignore` filtering, code file visibility, the code viewer's line-number gutter, and the color theme.
 
 ## What it handles
 
@@ -21,6 +21,7 @@ Loads Naskah's TOML configuration and resolves the settings the app needs at sta
 - Reads `respect_gitignore` (default `false`). When true, the binary and `App` pass the toggle to browser listings, background folder scans, and the search snapshot so entries matched by `.gitignore` files under `notes_dir` are hidden consistently. Existing behavior keeps ignored files visible unless the key is enabled.
 - Reads `code_extensions` (default empty). The allowlist controls which non-markdown files appear in the browser's `FILES` section (or `NOTES` when no code files are visible): entries are case-insensitive, an optional leading dot is accepted, empty/absent means markdown-only, and `"*"` allows every visible non-markdown file. Markdown files are always notes regardless of the list. The parsed value is `crate::browser::CodeExtensions`; the binary passes it to `browser::list_with` and stores it on `App`, which also carries the same filter to the background search scan so allowed code files are searchable by filename.
 - Reads `code_extensions_exclude` (default empty). The denylist uses the same syntax and takes precedence over the allowlist, including `"*"`: an excluded extension is hidden even when allowed, and `"*"` there hides every code file. It only subtracts — with an empty allowlist the browser stays markdown-only. Markdown notes are never affected.
+- Reads `code_line_numbers` (default `true`). It controls only the standalone code viewer's line-number gutter, not the Markdown reader. Omitting it leaves existing files untouched and resolves to `true`; newly created config files include `code_line_numbers = true` with a comment.
 - Reads `theme` (default empty). An omitted, empty, or `"default"` value selects the built-in `Theme` without reading a file. Any other value resolves to `themes/<name>/theme.toml` beside the config file and is loaded with `Theme::load`; names containing a path separator or `.`/`..` are rejected. The file's `[colors]` table holds UI colors, `[reader]` holds markdown body colors, and the optional `[syntax]` table holds code-block syntax colors. Theme file, TOML, and color errors surface as `ConfigError::Theme(ThemeError)`, whose message names the file.
 - Returns typed `ConfigError` values for unreadable, unwritable, or invalid config files, for theme-loading failures, and for missing HOME when `~` expansion is needed.
 
@@ -55,6 +56,7 @@ pub struct Config {
     pub wikilinks: bool,
     pub link_opener: Option<String>,
     pub code_extensions: CodeExtensions,
+    pub code_line_numbers: bool,
     pub respect_gitignore: bool,
     pub theme: Theme,
 }
@@ -95,6 +97,7 @@ pub enum ConfigError {
 - `Config.wikilinks` defaults to `true`; `Config.link_opener` is the trimmed command string or `None` when empty.
 - `Config.respect_gitignore` defaults to `false`; new config files include `respect_gitignore = false` with a comment.
 - `Config.code_extensions` is `CodeExtensions::markdown_only()` when the keys are absent or empty, otherwise the normalized allowlist minus the `code_extensions_exclude` denylist (`code_extensions = ["py", "rs"]` or `["*"]`). Loading never rewrites an existing config file; new config files include both keys as `[]` with comments. The only runtime rewrite is `exclude_extensions`, called by the binary for the in-app ignore action (`i`).
+- `Config.code_line_numbers` defaults to `true` when absent and applies only to the standalone code viewer's gutter, never the Markdown reader. New config files include `code_line_numbers = true` with a comment.
 - `Config.theme` is resolved at load time: `Theme::default()` unless `theme` names a valid theme file. An invalid name is `ThemeError::InvalidName`; a missing file, invalid TOML, or invalid color is reported with the theme file path.
 - `load()` reads the process environment. In debug builds it selects the project-local `.naskah/naskah.toml` instead of the standard path; release builds use the standard path. `load_from()` takes the config path and resolution inputs explicitly, which keeps filesystem tests independent of global environment variables.
 - `load_from()` also installs or refreshes `themes/example/theme.toml` relative to the config file. Failure to create that directory or write the template returns `CreateExampleThemeDir` or `WriteExampleTheme`.
@@ -113,4 +116,9 @@ let mut app = App::new(config.notes_dir, entries);
 app.code_extensions = config.code_extensions;
 app.respect_gitignore = config.respect_gitignore;
 app.theme = config.theme;
+```
+
+```toml
+# In naskah.toml; affects only the standalone code viewer.
+code_line_numbers = true
 ```

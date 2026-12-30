@@ -54,6 +54,9 @@ code_extensions = []
 # hides every code file. Same syntax as code_extensions. Markdown notes are
 # never affected.
 code_extensions_exclude = []
+
+# Show line numbers in the standalone code viewer (not the Markdown reader).
+code_line_numbers = true
 ";
 
 /// Raw TOML values. Unknown keys are ignored.
@@ -71,6 +74,8 @@ struct RawConfig {
     respect_gitignore: bool,
     code_extensions: Vec<String>,
     code_extensions_exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    code_line_numbers: bool,
 }
 
 impl Default for RawConfig {
@@ -85,6 +90,7 @@ impl Default for RawConfig {
             respect_gitignore: false,
             code_extensions: Vec::new(),
             code_extensions_exclude: Vec::new(),
+            code_line_numbers: true,
         }
     }
 }
@@ -117,6 +123,9 @@ pub struct Config {
     /// `code_extensions_exclude` denylist (which takes precedence); an empty
     /// allowlist means markdown-only browsing.
     pub code_extensions: CodeExtensions,
+    /// Whether the standalone code viewer shows line numbers; the Markdown
+    /// reader is unaffected.
+    pub code_line_numbers: bool,
 }
 
 /// Return the config path used by [`Config::load`].
@@ -174,6 +183,7 @@ impl Config {
             respect_gitignore,
             code_extensions,
             code_extensions_exclude,
+            code_line_numbers,
         } = read_or_create(path)?;
 
         let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -208,6 +218,7 @@ impl Config {
                 code_extensions,
                 code_extensions_exclude,
             ),
+            code_line_numbers,
         })
     }
 }
@@ -513,5 +524,44 @@ mod tests {
             fs::read_to_string(&theme_path).expect("read refreshed example theme"),
             include_str!("../themes/example/theme.toml")
         );
+    }
+
+    #[test]
+    fn omitted_code_line_numbers_defaults_to_true_without_rewriting() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config_path = temp.path().join("naskah/naskah.toml");
+        fs::create_dir_all(config_path.parent().expect("config parent"))
+            .expect("create config dir");
+        fs::write(&config_path, "# existing config\n").expect("write existing config");
+
+        let config = Config::load_from(&config_path, temp.path(), None, None).expect("load config");
+        assert!(config.code_line_numbers);
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("read config"),
+            "# existing config\n"
+        );
+    }
+
+    #[test]
+    fn code_line_numbers_parses_explicit_true_and_false() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config_path = temp.path().join("naskah/naskah.toml");
+        fs::create_dir_all(config_path.parent().expect("config parent"))
+            .expect("create config dir");
+
+        for (value, expected) in [("true", true), ("false", false)] {
+            fs::write(&config_path, format!("code_line_numbers = {value}\n"))
+                .expect("write config");
+            let config =
+                Config::load_from(&config_path, temp.path(), None, None).expect("load config");
+            assert_eq!(config.code_line_numbers, expected);
+        }
+    }
+
+    #[test]
+    fn default_content_enables_code_line_numbers() {
+        assert!(DEFAULT_CONTENT.contains("code_line_numbers = true"));
+        let raw = parse(Path::new("naskah.toml"), DEFAULT_CONTENT).expect("parse default content");
+        assert!(raw.code_line_numbers);
     }
 }
