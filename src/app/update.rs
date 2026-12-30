@@ -374,6 +374,16 @@ impl App {
     /// Ctrl-C still quits. A shown `error` clears on the next non-quit key so
     /// the help row returns; `watcher_error` stays until the next successful
     /// refresh.
+    ///
+    /// In-note search: `/` starts the query prompt (clearing any prior
+    /// search); while editing, keys type into the query instead (see
+    /// `handle_reader_search_editing_key` in `app::reader_search`); once
+    /// confirmed, `n`/`N` cycle matches and `Esc` first clears the search,
+    /// then (with no search) closes the reader like `q`. All movement,
+    /// `e`, `h`/`l`, and link-number entry keep working with a confirmed
+    /// search active. The link-create and link-chooser modals keep priority
+    /// over search and can never open while it is editing, because numbers
+    /// typed into a pending link number are digits, not search input.
     fn handle_reader_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
@@ -385,6 +395,14 @@ impl App {
         }
         if self.link_chooser.is_some() {
             return self.handle_chooser_key(key);
+        }
+
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.is_search_editing())
+        {
+            return self.handle_reader_search_editing_key(key);
         }
 
         if self.link_entry.is_some() {
@@ -411,8 +429,51 @@ impl App {
             }
         }
 
-        if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+        if matches!(key.code, KeyCode::Char('q')) {
             self.close_reader();
+            return Vec::new();
+        }
+        if key.code == KeyCode::Esc {
+            // A confirmed search takes the first Esc: clear it and stay in
+            // the reader (a normal non-quit key, so notices still clear).
+            if self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.is_search_active())
+            {
+                self.error = None;
+                self.link_notice = None;
+                self.clear_reader_search();
+            } else {
+                self.close_reader();
+            }
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::Char('/'))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            // Start a fresh query prompt; `start_search` clears prior state.
+            // A pending link number was already cancelled above when `/`
+            // fell through, so the slash opens cleanly in normal state.
+            if let Some(reader) = self.reader.as_mut() {
+                reader.start_search();
+            }
+            self.reader_search_cursor = 0;
+            self.error = None;
+            self.link_notice = None;
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::Char('n' | 'N')) && super::prompt::is_typing(&key) {
+            self.error = None;
+            self.link_notice = None;
+            if let Some(reader) = self.reader.as_mut() {
+                if matches!(key.code, KeyCode::Char('n')) {
+                    reader.next_match();
+                } else {
+                    reader.previous_match();
+                }
+            }
             return Vec::new();
         }
         if matches!(key.code, KeyCode::Char('h') | KeyCode::Left) {

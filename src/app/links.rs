@@ -163,6 +163,15 @@ impl App {
         self.link_chooser = None;
         self.link_create = None;
         self.link_notice = None;
+        // A note change (open, link follow, reader history, create-from-
+        // unresolved) also discards any search prompt or confirmed search;
+        // the fresh `Reader` starts clean, and a failed open leaves no
+        // stale prompt cursor. Same-note reloads and editor round-trips
+        // never call this, so their search survives (see `open_reader`).
+        self.reader_search_cursor = 0;
+        if let Some(reader) = self.reader.as_mut() {
+            reader.clear_search();
+        }
     }
 
     /// Type another digit into the pending link number.

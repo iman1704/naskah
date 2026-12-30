@@ -5,6 +5,7 @@ mod history;
 mod links;
 pub mod message;
 mod prompt;
+mod reader_search;
 pub mod refresh;
 mod search;
 mod selection;
@@ -33,6 +34,7 @@ pub use history::{
 pub use links::{LinkChooser, LinkChooserView, PendingLinkCreate, ReaderLinkView, ReaderPosition};
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
+pub use reader_search::ReaderSearchView;
 pub use search::{SEARCH_CHROME_ROWS, SearchView};
 
 /// Rows reserved for the header, message line, footer rule, context line, and help line.
@@ -117,6 +119,11 @@ pub struct App {
     pub link_create: Option<PendingLinkCreate>,
     /// Transient reader link message, such as `no link 4`.
     pub link_notice: Option<String>,
+    /// Byte cursor into the reader search query while its prompt is being
+    /// edited, always on a character boundary. Reset when a search starts,
+    /// confirms, cancels, clears, or the reader closes or opens a note; the
+    /// query and matches themselves live in the open `Reader`.
+    pub reader_search_cursor: usize,
     /// Process-wide image store the reader prefetches through. The event loop
     /// drains its completions and refreshes the open reader.
     pub images: ImageStore,
@@ -217,6 +224,7 @@ impl App {
             link_chooser: None,
             link_create: None,
             link_notice: None,
+            reader_search_cursor: 0,
             images: ImageStore::shared(),
             image_picker: None,
             zellij_painter: false,
