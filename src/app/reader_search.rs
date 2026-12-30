@@ -10,24 +10,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 
-use super::prompt::{EditAction, edit_action, next_boundary, prev_boundary, word_left, word_right};
-use super::{App, Effect};
-
-/// Read-only reader search state for the help row: the query prompt while
-/// editing, or the confirmed position counter once the query is confirmed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReaderSearchView {
-    /// Query prompt being edited. `cursor` is a byte index into `query`,
-    /// always on a character boundary, for block-cursor rendering.
-    Editing { query: String, cursor: usize },
-    /// Confirmed search. `position` is the one-based current match (0 when
-    /// there are no matches) out of `total` matches.
-    Confirmed {
-        query: String,
-        position: usize,
-        total: usize,
-    },
-}
+use super::prompt::{EditAction, apply_edit_action, clamp_cursor, edit_action};
+use super::{App, Effect, ReaderSearchView};
 
 impl App {
     /// Help-row view model for the open reader's search, or `None` when no
@@ -108,58 +92,6 @@ impl App {
             reader.update_search_query(&value);
         }
         self.reader_search_cursor = cursor;
-    }
-}
-
-/// Clamp a stored byte cursor to `value`, stepping back to a character
-/// boundary when it lands inside or past the text. (Unlike `prev_boundary`,
-/// a cursor already on a boundary — including the end — stays put.)
-fn clamp_cursor(value: &str, cursor: usize) -> usize {
-    let mut cursor = cursor.min(value.len());
-    while !value.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    cursor
-}
-
-/// Apply a shared prompt editing action to a query string and its byte
-/// cursor, keeping the cursor on character boundaries. Mirrors the prompt
-/// and vault-search editing behavior in `src/app/prompt.rs`.
-fn apply_edit_action(value: &mut String, cursor: &mut usize, action: EditAction) {
-    match action {
-        EditAction::Insert(character) => {
-            value.insert(*cursor, character);
-            *cursor += character.len_utf8();
-        }
-        EditAction::Backspace => {
-            let previous = prev_boundary(value, *cursor);
-            value.drain(previous..*cursor);
-            *cursor = previous;
-        }
-        EditAction::Delete => {
-            let next = next_boundary(value, *cursor);
-            value.drain(*cursor..next);
-        }
-        EditAction::DeleteWordBackward => {
-            let previous = word_left(value, *cursor);
-            value.drain(previous..*cursor);
-            *cursor = previous;
-        }
-        EditAction::DeleteWordForward => {
-            let next = word_right(value, *cursor);
-            value.drain(*cursor..next);
-        }
-        EditAction::DeleteToStart => {
-            value.drain(..*cursor);
-            *cursor = 0;
-        }
-        EditAction::DeleteToEnd => value.truncate(*cursor),
-        EditAction::MoveLeft => *cursor = prev_boundary(value, *cursor),
-        EditAction::MoveRight => *cursor = next_boundary(value, *cursor),
-        EditAction::MoveWordLeft => *cursor = word_left(value, *cursor),
-        EditAction::MoveWordRight => *cursor = word_right(value, *cursor),
-        EditAction::MoveStart => *cursor = 0,
-        EditAction::MoveEnd => *cursor = value.len(),
     }
 }
 

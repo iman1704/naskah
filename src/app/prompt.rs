@@ -286,6 +286,61 @@ fn apply_prompt_action(prompt: &mut Prompt, action: EditAction) {
     }
 }
 
+/// Clamp a stored byte cursor to `value`, stepping back to a character
+/// boundary when it lands inside or past the text. (Unlike `prev_boundary`,
+/// a cursor already on a boundary — including the end — stays put.)
+///
+/// Shared by the reader and code viewer search prompts, which keep the same
+/// byte-cursor model.
+pub(super) fn clamp_cursor(value: &str, cursor: usize) -> usize {
+    let mut cursor = cursor.min(value.len());
+    while !value.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    cursor
+}
+
+/// Apply a shared prompt editing action to a query string and its byte
+/// cursor, keeping the cursor on character boundaries. Shared by the reader
+/// and code viewer search prompts.
+pub(super) fn apply_edit_action(value: &mut String, cursor: &mut usize, action: EditAction) {
+    match action {
+        EditAction::Insert(character) => {
+            value.insert(*cursor, character);
+            *cursor += character.len_utf8();
+        }
+        EditAction::Backspace => {
+            let previous = prev_boundary(value, *cursor);
+            value.drain(previous..*cursor);
+            *cursor = previous;
+        }
+        EditAction::Delete => {
+            let next = next_boundary(value, *cursor);
+            value.drain(*cursor..next);
+        }
+        EditAction::DeleteWordBackward => {
+            let previous = word_left(value, *cursor);
+            value.drain(previous..*cursor);
+            *cursor = previous;
+        }
+        EditAction::DeleteWordForward => {
+            let next = word_right(value, *cursor);
+            value.drain(*cursor..next);
+        }
+        EditAction::DeleteToStart => {
+            value.drain(..*cursor);
+            *cursor = 0;
+        }
+        EditAction::DeleteToEnd => value.truncate(*cursor),
+        EditAction::MoveLeft => *cursor = prev_boundary(value, *cursor),
+        EditAction::MoveRight => *cursor = next_boundary(value, *cursor),
+        EditAction::MoveWordLeft => *cursor = word_left(value, *cursor),
+        EditAction::MoveWordRight => *cursor = word_right(value, *cursor),
+        EditAction::MoveStart => *cursor = 0,
+        EditAction::MoveEnd => *cursor = value.len(),
+    }
+}
+
 /// Append a slash to directories in status messages.
 fn display_name(name: &str, is_dir: bool) -> String {
     if is_dir {

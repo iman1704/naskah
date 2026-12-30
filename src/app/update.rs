@@ -307,6 +307,9 @@ impl App {
         ) {
             Ok(viewer) => {
                 self.code_view = Some(viewer);
+                // Opening a file starts with a fresh viewer and no search;
+                // forget any prompt cursor left by the previous file.
+                self.code_search_cursor = 0;
                 self.status = None;
                 self.error = None;
             }
@@ -449,10 +452,7 @@ impl App {
             }
             return Vec::new();
         }
-        if matches!(key.code, KeyCode::Char('/'))
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-        {
+        if matches!(key.code, KeyCode::Char('/')) && super::prompt::is_typing(&key) {
             // Start a fresh query prompt; `start_search` clears prior state.
             // A pending link number was already cancelled above when `/`
             // fell through, so the slash opens cleanly in normal state.
@@ -524,20 +524,74 @@ impl App {
 
     /// Code viewer keys: movement scrolls the highlighted file; `e` edits it
     /// in the external editor and returns to the viewer reloaded at the same
-    /// position; `q`/`esc`/`h`/`left` return to the browser with the cursor
-    /// unchanged. Digits and `t` are ignored; Ctrl-C still quits. A shown
-    /// `error` clears on the next non-quit key.
+    /// position (keeping any search); `q`/`esc`/`h`/`left` return to the
+    /// browser with the cursor unchanged. Digits and `t` are ignored; Ctrl-C
+    /// still quits. A shown `error` clears on the next non-quit key.
+    ///
+    /// In-file search mirrors the reader: `/` opens the query prompt (also
+    /// restarting one after a confirmed search), typing edits live, Enter
+    /// confirms, `n`/`N` cycle matches, and `Esc` is staged — cancel the
+    /// prompt (and clear the search) first, then clear a confirmed search,
+    /// only then close. Close drops the viewer (and its search state) and
+    /// resets the app prompt cursor; the editing prompt takes precedence
+    /// over a shown `error` display while typing.
     fn handle_code_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
             return Vec::new();
         }
 
+        if self
+            .code_view
+            .as_ref()
+            .is_some_and(|viewer| viewer.is_search_editing())
+        {
+            return self.handle_code_search_editing_key(key);
+        }
+
+        if matches!(key.code, KeyCode::Esc) {
+            if self
+                .code_view
+                .as_ref()
+                .is_some_and(|viewer| viewer.is_search_active())
+            {
+                self.error = None;
+                self.clear_code_search();
+                return Vec::new();
+            }
+            self.close_code_view();
+            return Vec::new();
+        }
+
         if matches!(
             key.code,
-            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left
+            KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Left
         ) {
-            self.code_view = None;
+            self.close_code_view();
+            return Vec::new();
+        }
+
+        // `/` starts a fresh prompt; `start_search` clears prior state.
+        if matches!(key.code, KeyCode::Char('/')) && super::prompt::is_typing(&key) {
+            if let Some(viewer) = self.code_view.as_mut() {
+                viewer.start_search();
+            }
+            self.code_search_cursor = 0;
+            self.error = None;
+            return Vec::new();
+        }
+
+        if matches!(key.code, KeyCode::Char('n' | 'N')) && super::prompt::is_typing(&key) {
+            self.error = None;
+            if let Some(viewer) = self.code_view.as_mut()
+                && viewer.is_search_active()
+            {
+                if key.code == KeyCode::Char('n') {
+                    viewer.next_match();
+                } else {
+                    viewer.previous_match();
+                }
+            }
             return Vec::new();
         }
 
@@ -566,6 +620,13 @@ impl App {
         }
 
         Vec::new()
+    }
+
+    /// Close the code viewer, dropping its search state and forgetting the
+    /// app prompt cursor.
+    fn close_code_view(&mut self) {
+        self.code_view = None;
+        self.code_search_cursor = 0;
     }
 
     /// Open the cursor entry in the external editor. Like rename, editing is

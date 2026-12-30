@@ -1,6 +1,7 @@
 //! Application state and the `Msg`/`Effect` update loop.
 
 pub mod clipboard;
+mod code_search;
 mod history;
 mod links;
 pub mod message;
@@ -34,8 +35,29 @@ pub use history::{
 pub use links::{LinkChooser, LinkChooserView, PendingLinkCreate, ReaderLinkView, ReaderPosition};
 pub use message::{Effect, Msg};
 pub use prompt::{Confirm, Prompt, PromptKind};
-pub use reader_search::ReaderSearchView;
 pub use search::{SEARCH_CHROME_ROWS, SearchView};
+
+/// Help-row state for the inline search prompts in the reader and code
+/// viewer: the query prompt while editing, or the confirmed position counter
+/// once the query is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSearchView {
+    /// Query prompt being edited. `cursor` is a byte index into `query`,
+    /// always on a character boundary, for block-cursor rendering.
+    Editing { query: String, cursor: usize },
+    /// Confirmed search. `position` is the one-based current match (0 when
+    /// there are no matches) out of `total` matches.
+    Confirmed {
+        query: String,
+        position: usize,
+        total: usize,
+    },
+}
+
+/// Reader-facing name for [`InlineSearchView`].
+pub type ReaderSearchView = InlineSearchView;
+/// Code-viewer-facing name for [`InlineSearchView`].
+pub type CodeSearchView = InlineSearchView;
 
 /// Rows reserved for the header, message line, footer rule, context line, and help line.
 pub const CHROME_ROWS: u16 = 5;
@@ -124,6 +146,11 @@ pub struct App {
     /// confirms, cancels, clears, or the reader closes or opens a note; the
     /// query and matches themselves live in the open `Reader`.
     pub reader_search_cursor: usize,
+    /// Byte cursor into the code viewer search query while its prompt is being
+    /// edited, always on a character boundary. Reset when a search starts,
+    /// confirms, cancels, clears, or the viewer closes or opens a file; the
+    /// query and matches themselves live in the open `CodeViewer`.
+    pub code_search_cursor: usize,
     /// Process-wide image store the reader prefetches through. The event loop
     /// drains its completions and refreshes the open reader.
     pub images: ImageStore,
@@ -225,6 +252,7 @@ impl App {
             link_create: None,
             link_notice: None,
             reader_search_cursor: 0,
+            code_search_cursor: 0,
             images: ImageStore::shared(),
             image_picker: None,
             zellij_painter: false,
