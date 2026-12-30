@@ -115,29 +115,40 @@ the pieces that are already extension-agnostic: the `[syntax]` theme and
 ## Viewer screen
 
 The code viewer is a full-screen view with the same chrome as the reader
-(header with the file path and scroll percentage, footer rule, help row),
-minus everything markdown/link-specific:
+(header with the file path, source-line summary, and scroll percentage,
+footer rule, help row), minus everything markdown/link-specific:
 
 ```
-Naskah  ~/notes/project/main.rs                       42%
-fn main() {
-    ...
+Naskah  ~/notes/project/main.rs             1-24/120 · 42%
+ 1  fn main() {
+ 2      ...
 ─────────────────────────────────────────────────────────────────────
-↑/↓ scroll · PgDn/PgUp page · e edit · Esc back
+↑/↓ scroll · g/G top/bottom · <n>g line · e edit · Esc back
 ```
 
-- **Full width, no wrap:** code is shown at the terminal's full width in a
-  left-aligned block — not the reader's centered 100-cell column. Lines are
-  not wrapped; a line longer than the width is clipped at the right edge
-  (horizontal scrolling is deferred, see below). Tabs are rendered expanded;
-  the exact tab width is set during development.
-- **No line numbers in this MVP** (deferred, below).
-- **Header:** brand, the file path (home-shortened like the reader), and
-  the scroll percentage, right-aligned.
-- **Help row:** the code-viewer keys only — scroll/page keys, `e` edit, and
-  the back keys. No link hints (`1-9 link`), no history hints. The `?`
-  overlay's reader section is unchanged; whether the overlay gains a code
-  section is decided during development.
+- **Full width, no wrap:** code is shown in a left-aligned block across the
+  width available beside the optional gutter — not the reader's centered
+  100-cell column. Lines are not wrapped; a line longer than the width is
+  clipped at the right edge (horizontal scrolling is deferred, see below).
+  Tabs are rendered expanded; the exact tab width is set during development.
+- **Line-number gutter (implemented):** `code_line_numbers` is a boolean
+  config key that defaults to `true` when omitted. Newly created config files
+  include `code_line_numbers = true` with a concise comment; existing config
+  files are not rewritten. When enabled, the standalone code viewer shows a
+  dim, right-aligned gutter of 1-based source line numbers; when false, the
+  gutter is hidden. A confirmed `<n>g` jump briefly highlights the resolved
+  target's whole visible row (detailed below); a hidden gutter draws no
+  highlight. It never changes the Markdown reader.
+- **Header:** brand, the file path (home-shortened like the reader), the
+  visible inclusive 1-based source-line range and total source-line count,
+  and the scroll percentage, rendered responsively on narrow terminals
+  without overflowing the row.
+- **Help row:** the code-viewer keys — scroll/page keys, `g`/`G` and
+  `<n>g`/`<n>G` navigation, `e` edit, and the back keys. While a line number
+  is pending, the help row shows the pending numeric entry instead (search
+  editing keeps precedence below). No link hints (`1-9 link`), no history
+  hints. The `?` overlay's reader section is unchanged; its existing CODE
+  section documents code-viewer keys, including `<n>g`.
 - **Live reload:** the viewer watches the open file like the reader does
   and reloads on save, preserving the scroll position, using the same
   size + modification-time stamp approach. If the file becomes unreadable
@@ -153,10 +164,13 @@ fn main() {
 | `j` / `Down` | Scroll down one line |
 | `k` / `Up` | Scroll up one line |
 | `PageDown` / `PageUp` | Scroll one page |
-| `g` / `Home` | Jump to the top |
+| `g` / `Home` | Jump to the top (standalone `g`, or `Home`) |
 | `G` / `End` | Jump to the bottom |
+| `<n>g` | Clear pending entry, go to 1-based source line `n` (`0g` goes to the top), and highlight the resolved number for 3s when the gutter is shown |
+| `<n>G` | Clear pending entry and go to the bottom |
 | `e` | Open in the external editor; on return, reload and keep position |
-| `q` / `Esc` / `h` / `Left` | Back to the browser, cursor unchanged |
+| `q` / `h` / `Left` | Back to the browser, cursor unchanged |
+| `Esc` | Cancel only a pending line entry if present; otherwise apply the staged search `Esc` behavior before closing |
 | `Ctrl-C` | Quit Naskah |
 
 - Movement keys mirror the reader's so the two viewers feel the same.
@@ -164,7 +178,63 @@ fn main() {
   apply: code files are not in the link history, and following a link from
   a note to a code file is out of scope (below). In the code viewer, `h`
   simply goes back to the browser, like `q`.
-- Digits type nothing in this view (no link-number entry); they are ignored.
+- **Go-to-line and pending numeric entry (implemented, code viewer only):**
+  - In normal code-viewer state (not search editing), typing ASCII digits
+    starts or extends a pending numeric entry and shows it in the help row.
+    Leading zeros are accepted (`007g` goes to line 7).
+  - `Backspace` removes the last digit; removing the last remaining digit
+    leaves no pending entry. `Esc` cancels only the pending entry and stays
+    in the viewer (including when a confirmed search remains active).
+  - `<n>g` consumes the entry and goes to that 1-based source line. Target
+    `0` (`0g`) goes to the top. Targets beyond the last line and numeric
+    overflow go to the bottom. A valid target already inside the visible
+    inclusive line range leaves the viewport unchanged; a valid offscreen
+    target is centered where possible, clamped to the scroll boundaries.
+  - `<n>G` clears the pending entry and goes to the bottom, regardless of
+    `n`. Standalone `g` and `Home` still go to the top; standalone `G` and
+    `End` still go to the bottom.
+  - An unrelated key cancels the pending entry without performing that
+    key's normal viewer action: for example, after `12`, `j` only cancels
+    (no scroll), `/` only cancels (does not open search), and `q` only
+    cancels (does not close). Global `Ctrl-C` still quits.
+  - Search editing takes precedence: while the `/` prompt is being edited,
+    digits (including digits typed immediately after `/`) are ordinary query
+    text and never start or modify a pending line entry, and `Backspace` and
+    `Esc` edit/cancel the search prompt as specified in
+    `code-reader-search.md`.
+  - Pending entry resets on viewer close and when another file is opened;
+    `<n>g` and `<n>G` also consume/clear it. It never triggers numbered-link
+    following, and the Markdown reader's numbered-link digit entry is
+    completely unchanged.
+- **Target-row highlight after `<n>g` (code viewer only):**
+  - Lowercase `g` (`<n>g`) is the confirmation key; `Enter` does not confirm
+    numeric go-to-line (with pending digits it is an unrelated key that only
+    cancels the entry, so it jumps nowhere and creates no highlight).
+  - For 3 seconds from confirmation, the resolved target line's entire
+    visible row (gutter, gap, source spans, line base style, and trailing
+    cells padded to the content width) uses the existing cursor
+    background (`Theme::cursor_row().bg`). The target gutter number keeps
+    the full `Theme::cursor_row()` style (cursor foreground/background plus
+    bold); every other span keeps its foreground/modifiers (syntax and
+    search styling preserved) with only the background overridden. Rows at
+    or over the content width get no padding (Paragraph clips the excess);
+    padding is computed by display width, not character count, and is safe
+    at tiny widths. Non-target rows are unchanged.
+  - The resolved target is line 1 for `0g`, the requested valid 1-based line
+    otherwise (including an already-visible target that causes no scroll),
+    and the last line for an out-of-range target or numeric overflow. An
+    empty file has no highlight.
+  - A new `<n>g` replaces the previous highlight target and its deadline.
+    Closing the viewer or opening/attempting to open another code file
+    (whether the open succeeds or fails) clears the highlight.
+    `<n>G`, standalone navigation (`g`/`Home`/`G`/`End`, etc.), and ordinary
+    scrolling do not create a highlight.
+  - With `code_line_numbers = false`, the `<n>g` jump behaves identically
+    and no highlight is drawn. Expiry is deadline-based: the event loop caps
+    its existing poll timeout by the App highlight's remaining deadline,
+    expires the highlight before drawing, and redraws without requiring
+    another keypress; there is no separate timer thread and no continuous
+    redraw loop. The Markdown reader is unchanged.
 - `t` (history) is not handled in the code viewer, matching the reader.
 - Prompt/confirmation/help overlays behave as they do over the reader; the
   viewer keeps its position underneath.
@@ -180,7 +250,10 @@ fn main() {
   (`Theme::reader_render_theme` → `syntect_theme`). When no `[syntax]`
   token is set, the built-in `SyntaxTheme::default()` palette is used, so
   language defaults match what mdcat shows for code blocks today.
-  **No new theme keys.**
+  **No new theme keys.** The 3-second `<n>g` target highlight reuses the
+  existing cursor-row style rather than adding theme keys: the target number
+  keeps the full cursor foreground/background + bold, and the rest of the
+  row gets only the cursor background (foregrounds/modifiers preserved).
 - **Load cost:** the `SyntaxSet` is loaded lazily on first code-file open,
   not at startup, so markdown-only users never pay for it.
 - **Plain-text files** (`.txt`, unknown extensions the user chooses to
@@ -193,8 +266,10 @@ fn main() {
 - No touching the markdown rendering pipeline: `Reader`, mdcat rendering,
   link extraction/indexing/resolution, images, and wikilinks are unchanged
   except for the open-dispatch seam.
-- No line numbers, no wrap toggle, no horizontal scrolling, no goto-line,
-  no find-in-file in this MVP.
+- No line-number gutter in the Markdown reader and no change to its
+  numbered-link digit entry. In the code viewer, line numbers and
+  go-to-line are implemented as above; no wrap toggle or horizontal
+  scrolling. In-file search is specified in `code-reader-search.md`.
 - No following links to code files from notes, and no code files in the
   `h`/`l` reader history or the link index.
 - No body search over code files (vault search lists allowed code files by
@@ -229,41 +304,85 @@ fn main() {
   spec), and no code file enters the link index, note-metadata cache, or
   reader history.
 - Narrow/small terminals render without panicking (lines clip; chrome
-  truncates as the reader's does).
+  truncates/adapts as the reader's does, including a responsive source-line
+  range/total and percentage header).
+- `code_line_numbers` defaults to `true` both when omitted and in newly
+  written config files (with a comment and `code_line_numbers = true`).
+  When true, only the standalone code viewer shows a dim, right-aligned
+  1-based gutter; when false, it does not. The Markdown reader never gains
+  this gutter.
+- The code-viewer header shows the visible inclusive 1-based source-line
+  range and total line count alongside scroll percentage, adapting on narrow
+  terminals.
+- Normal code-viewer digit entry supports `<n>g` (including `0g` → top,
+  leading zeros, out-of-range/overflow → bottom, no movement for visible
+  targets, centered/clamped offscreen jumps), `<n>G` → clear and bottom,
+  standalone `g`/`G` and `Home`/`End` aliases, help-row pending display,
+  `Backspace` last-digit removal, `Esc` cancelling only the entry, and
+  unrelated keys cancelling without acting. Search editing keeps digit,
+  `Backspace`, and `Esc` precedence; close/file change resets entry; Markdown
+  reader numbered-link entry is unchanged.
+- Lowercase `g` (`<n>g`), never `Enter`, confirms numeric go-to-line and sets
+  a 3-second whole-row highlight on the resolved target: cursor background
+  across gutter, gap, source, and trailing cells to the content edge; the
+  number keeps cursor foreground/background + bold, and gap/source keep
+  their foregrounds/modifiers (only background overridden). Resolved
+  line is 1 for `0g`, requested valid line (including visible/no-scroll
+  targets) otherwise, last line for out-of-range/overflow, and none for an
+  empty file. A new `<n>g` replaces target/deadline; viewer close or
+  opening/attempting another code file clears it. `<n>G`, standalone
+  navigation, and ordinary scrolling create none; a hidden gutter draws none
+  while jumps still work. Expiry is deadline-driven, redraws without another
+  keypress, and uses no continuous redraw loop; Markdown reader is unchanged.
 
 ## Implementation map
 
-For the future implementation task; this spec changes no code.
+Implementation map for code reading and its finalized line-number and
+go-to-line extension:
 
 | Area | Where | Change |
 |---|---|---|
-| Config | `src/config.rs`, `docs/config.md` | `code_extensions` allowlist and `code_extensions_exclude` denylist with markdown-only default; documented in `DEFAULT_CONTENT`; tests for parse/defaults/precedence |
+| Config | `src/config.rs`, `docs/config.md` | `code_extensions` allowlist and `code_extensions_exclude` denylist with markdown-only default; `code_line_numbers` default `true` documented in `DEFAULT_CONTENT`; tests for parse/defaults/precedence and omitted `code_line_numbers` default |
 | Listing | `src/browser.rs`, `docs/browser.md` | `list()` visibility filter beside the existing `.md` rule; entry kind distinguishes note vs. code; folder previews/counts stay markdown-only |
-| Viewer | new `src/code.rs`, new `docs/code.md` | UTF-8 read + size cap, `syntect` highlighting into ratatui text, scroll/page/top/bottom, `reload_if_changed`; mirror the `Reader` surface where sensible |
-| App state/routing | `src/app/mod.rs`, `src/app/update.rs`, `src/app/refresh.rs`, `docs/app.md` | `code_view` beside `reader`; unified `FILES` section with `NOTES` fallback; open dispatch by kind; watcher reload for the open code file; `e` return-to-viewer |
-| Rendering | `src/ui/browser.rs`, new `src/ui/code.rs` (or beside `src/ui/reader.rs`), `docs/ui.md` | `FILES` rows with a single total count and no language subheaders, original `NOTES` fallback, code glyph, full-width viewer draw with its own help row |
-| Theme reuse | `src/ui/theme.rs`, `docs/ui.md` | Reuse `reader_render_theme()`/`syntect_theme()`; `None` syntax → `SyntaxTheme::default()` for the code viewer; no new keys |
+| Viewer | `src/code.rs`, `docs/code.md` | UTF-8 read + size cap, `syntect` highlighting into ratatui text, scroll/page/top/bottom, `reload_if_changed`, visible inclusive 1-based line range, and `go_to_line` scrolling only (CodeViewer returns no resolved-target result and owns no highlight target/deadline state or expiry) |
+| App state/routing | `src/app/mod.rs`, `src/app/update.rs`, `src/app/refresh.rs`, `docs/app.md` | `code_view` beside `reader`; unified `FILES` section with `NOTES` fallback; open dispatch by kind; watcher reload for the open code file; `e` return-to-viewer; pending line-entry routing, App-owned resolved target and `Instant` deadline state for the 3-second highlight (`<n>g` `g`-only creation, replacement, close/another-file-open-attempt clearing, and expiry handling), and search-editing precedence |
+| Event loop | `src/main.rs` | Caps its existing 25ms/250ms poll timeout by the App highlight's remaining deadline, expires the highlight before drawing, and redraws on expiry without another keypress, a separate timer thread, or a continuous redraw loop |
+| Rendering | `src/ui/browser.rs`, `src/ui/code.rs`, `docs/ui.md` | `FILES` rows with a single total count and no language subheaders, original `NOTES` fallback, code glyph, full-width viewer draw with optional dim right-aligned gutter, whole-row cursor-background target highlight (number keeps full `cursor_row()`), responsive range/total header, and pending-entry help row |
+| Theme reuse | `src/ui/theme.rs`, `docs/ui.md` | Reuse `reader_render_theme()`/`syntect_theme()` and existing cursor foreground/background + bold (`cursor_row`): full style on the target number, cursor background only on the rest of the target row; `None` syntax → `SyntaxTheme::default()` for the code viewer; no new keys |
 
-Tests for that task (focused, per the project workflow): visibility
-filtering (default off, allowlist/denylist behaviour, hidden files,
-extension case); unified `FILES` listing, `NOTES` fallback, extension grouping
-and code titles; open dispatch
-(markdown → reader, code → viewer, binary → error); highlighting smoke
-tests (known token colours, plain-text fallback, theme on/off); reload on
-save preserving position; size-cap and non-UTF-8 errors; narrow-terminal
-rendering without panics; regression checks that notes/links are unchanged
-and search matches its spec (including code filenames by config filter).
+Focused tests (per the project workflow): visibility filtering (default
+off, allowlist/denylist behaviour, hidden files, extension case); unified
+`FILES` listing, `NOTES` fallback, extension grouping and code titles; open
+dispatch (markdown → reader, code → viewer, binary → error); highlighting
+smoke tests (known token colours, plain-text fallback, theme on/off); reload
+on save preserving position; size-cap and non-UTF-8 errors; `code_line_numbers`
+default/parse/gutter toggle; visible range and `go_to_line` edge cases;
+pending-entry editing, help-row display, search-editing precedence, unrelated
+keys, and close/file-change resets; deterministic `<n>g` target-row
+highlight tests covering lowercase-`g` confirmation (`Enter` does not confirm),
+target mapping (`0g` → 1, valid/visible target, out-of-range/overflow → last,
+empty file → none), new `<n>g` target/deadline replacement, clear on viewer
+close and on successful or failed attempts to open another code file, no
+creation by `<n>G`/standalone navigation/scrolling, and no highlight when
+`code_line_numbers = false` while the jump still works; deadline-boundary
+expiry via injected/fake time without sleeps, scheduled expiry redraw with no
+keypress and no continuous redraw loop; span-level rendering checks that
+the whole target row gets the cursor background while the number keeps
+cursor foreground/background + bold and gap/source foregrounds/modifiers are
+preserved, trailing cells fill to exact display width (wide-character and
+tiny-width cases included), and non-target rows match baseline;
+narrow-terminal rendering without panics; regression
+checks that Markdown reader links/numbered digits and code search are
+unchanged and search matches its spec.
 
 ## Open decisions (during development)
 
 - The code-file glyph/icon in the browser list.
 - The size/line cap values and their error wording.
 - Tab width, long-line clipping, and empty-state wording with code visibility on.
-- Whether the `?` help overlay documents the code viewer.
 
 ## Deferred / later
 
-- Line numbers and a goto-line key.
 - Horizontal scrolling for long lines; optional soft-wrap toggle.
 - Following a note link to a code file (opens the viewer) and including
   code files in reader history.

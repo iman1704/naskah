@@ -53,7 +53,16 @@ link_opener = ""
 theme = ""
 # Hide files and folders matched by .gitignore files under notes_dir.
 respect_gitignore = false
+# Show line numbers in the standalone code viewer (not the Markdown reader).
+code_line_numbers = true
 ```
+
+`code_line_numbers` is optional and defaults to `true` when omitted. Set it to
+`false` to hide the code viewer's dim, right-aligned gutter; it never changes
+the Markdown reader. Existing config files are not rewritten on load. In the
+code viewer, the header also shows the visible inclusive 1-based source-line
+range and total line count alongside the scroll percentage, adapting on
+narrow terminals.
 
 Naskah also writes a commented reference theme to
 `themes/example/theme.toml` beside the config file on startup. Copy it to
@@ -73,7 +82,11 @@ Core keys (`?` shows the full reference in-app):
 - `space` / `v` — select one / select range, `esc` — clear selection
 - `a` / `A` — new note / new folder, `R` — rename, `y` / `x` / `p` — copy / cut / paste, `d` — move to trash
 - In the reader, `/` searches the open note (`enter` confirms, `n`/`N` step through matches, `esc` clears); type a link number then `enter` to follow it; `h`/`l` (or ←/→) move back/forward through reader history, `q`/`esc` return to the browser
-- In the code viewer, `/` searches the open file (`enter` confirms, `n`/`N` step through matches, `esc` clears before closing), `e` edits, and `q`/`esc` return to the browser
+- In the code viewer, `/` searches the open file (`enter` confirms, `n`/`N` step through matches, `esc` clears before closing), `e` edits, and `q`/`esc` return to the browser. Its line navigation is independent of Markdown reader numbered links:
+  - `g` / `Home` go to the top and `G` / `End` go to the bottom. `<n>g` (lowercase `g` confirms; `enter` does not) goes to 1-based source line `n` (`0g` goes to the top; leading zeros are accepted; out-of-range targets and numeric overflow go to the bottom). A target already on screen leaves the scroll position unchanged; an offscreen target is centered where possible and clamped at the boundaries.
+  - After lowercase `<n>g`, the resolved target's entire visible row uses the theme cursor background for 3 seconds: the gutter number keeps the full cursor foreground/background + bold, gap/source/trailing cells to the edge get the cursor background, and syntax/search foregrounds and modifiers are preserved (only the background changes). `0g` targets line 1, valid lines target themselves (even when visible), out-of-range/overflow targets the last line, and empty files show no highlight. A new `<n>g` replaces it; closing or opening/attempting another code file clears it. With `code_line_numbers = false`, jumps work without a highlight. The event loop caps its normal poll timeout by the remaining deadline and expires the highlight before redrawing, with no extra keypress or separate timer thread.
+  - Typing digits outside search editing shows the pending entry in the help row. `backspace` removes the last digit, `esc` cancels only the pending entry, `<n>G` clears the entry and goes to the bottom, and any unrelated key cancels the entry without performing its normal action (`Ctrl-C` still quits).
+  - While editing a `/` query, digits stay query text and search keys keep precedence. Pending entry resets when the viewer closes or another file is opened. Markdown reader numbered-link digit entry is unchanged.
 
 ## Features
 
