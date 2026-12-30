@@ -21,6 +21,7 @@ use crate::images::{ImageStore, collect_assets, resolve_reference};
 use crate::links::{
     RenderLink, escape_markdown_text, render_links, rewrite_links, rewrite_links_plain,
 };
+use crate::reader_search::{HighlightRange, MatchRange, ReaderSearch};
 use crate::ui::theme::{ReaderRenderTheme, Theme};
 use crate::zellij_images::{ZellijImages, marker_line};
 use pulldown_cmark::{Event, Parser, Tag};
@@ -108,6 +109,8 @@ pub struct Reader {
     /// Placeholder-free image painter for Zellij. When set, the reader
     /// renders text only and the painter emits the images around each frame.
     zellij: Option<ZellijImages>,
+    /// In-note search state over the rendered text lines.
+    search: ReaderSearch,
 }
 
 impl std::fmt::Debug for Reader {
@@ -246,6 +249,7 @@ impl Reader {
             overlays,
             wikilinks,
             zellij: None,
+            search: ReaderSearch::default(),
         };
         if reader.picker.is_some() {
             reader.prefetch_images();
@@ -322,6 +326,7 @@ impl Reader {
             overlays: false,
             wikilinks,
             zellij: None,
+            search: ReaderSearch::default(),
         };
         reader.prefetch_images();
         let base_url = reader.base_url();
@@ -371,7 +376,7 @@ impl Reader {
 
     /// Largest valid scroll offset, or zero when the note fits on screen.
     pub fn max_scroll(&self) -> usize {
-        if self.has_images() {
+        if self.has_images() && !self.search.is_active() {
             self.lines.saturating_sub(self.viewport)
         } else {
             self.content.lines.len().saturating_sub(self.viewport)
@@ -384,7 +389,7 @@ impl Reader {
         if max == 0 {
             100
         } else {
-            ((self.scroll as u32 * 100 + max as u32 / 2) / max as u32) as u16
+            (((self.scroll as u32 * 100 + max as u32 / 2) / max as u32) as u16).min(100)
         }
     }
 
@@ -395,6 +400,7 @@ impl Reader {
         let anchor = (self.zellij.is_some() && width.max(1) == self.width)
             .then(|| self.capture_anchor())
             .flatten();
+        let search_snapshot = self.search.snapshot(&self.content);
         let width = width.max(1);
         self.viewport = viewport;
 
@@ -423,6 +429,7 @@ impl Reader {
                 self.content = finish_content(content, &self.links, self.render_theme.link_style);
             }
             self.lines = self.content.lines.len();
+            self.search.recompute(&self.content, search_snapshot);
         }
 
         self.restore_position(anchor.as_ref(), ratio);
@@ -452,6 +459,7 @@ impl Reader {
             .is_some()
             .then(|| self.capture_anchor())
             .flatten();
+        let search_snapshot = self.search.snapshot(&self.content);
         let raw = fs::read_to_string(&self.path).map_err(|source| ReaderError::Read {
             path: self.path.clone(),
             source,
@@ -481,6 +489,7 @@ impl Reader {
         self.overlays = overlays;
         self.prefetch_images();
         self.lines = self.content.lines.len();
+        self.search.recompute(&self.content, search_snapshot);
 
         self.restore_position(anchor.as_ref(), ratio);
         Ok(())
@@ -500,6 +509,7 @@ impl Reader {
         if self.zellij.is_some() {
             let ratio = self.ratio();
             let anchor = self.capture_anchor();
+            let search_snapshot = self.search.snapshot(&self.content);
             self.content = render(
                 self.environment.as_ref(),
                 &self.source,
@@ -519,6 +529,7 @@ impl Reader {
             let content = std::mem::take(&mut self.content);
             self.content = finish_content(content, &self.links, self.render_theme.link_style);
             self.lines = self.content.lines.len();
+            self.search.recompute(&self.content, search_snapshot);
             self.restore_position(anchor.as_ref(), ratio);
         }
         Ok(())
@@ -614,6 +625,109 @@ impl Reader {
         };
         self.scroll = line.min(self.max_scroll());
         true
+    }
+
+    /// In-note search state over the rendered text lines.
+    pub fn search(&self) -> &ReaderSearch {
+        &self.search
+    }
+
+    /// Open the in-note search prompt, clearing any prior search and anchoring
+    /// live selection at the current scroll line.
+    pub fn start_search(&mut self) {
+        self.search.begin(self.scroll);
+    }
+
+    /// Clear all search state without moving the scroll position.
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+    }
+
+    /// Replace the live query, recomputing matches and scrolling the current
+    /// match into view. An empty query clears matches without scrolling.
+    pub fn update_search_query(&mut self, query: &str) {
+        self.search.update_query(query, &self.content);
+        if !query.is_empty() {
+            self.scroll_to_current_match();
+        }
+    }
+
+    /// Confirm the query and leave editing; an empty query clears the search.
+    pub fn confirm_search(&mut self) {
+        self.search.confirm();
+    }
+
+    /// Cancel the query prompt and clear the search.
+    pub fn cancel_search(&mut self) {
+        self.search.cancel();
+    }
+
+    /// Whether search is editing or has a non-empty confirmed query.
+    pub fn is_search_active(&self) -> bool {
+        self.search.is_active()
+    }
+
+    /// Whether the search query prompt is being edited.
+    pub fn is_search_editing(&self) -> bool {
+        self.search.editing()
+    }
+
+    /// The search query, verbatim.
+    pub fn search_query(&self) -> &str {
+        self.search.query()
+    }
+
+    /// All search matches in document order.
+    pub fn search_matches(&self) -> &[MatchRange] {
+        self.search.matches()
+    }
+
+    /// One-based current match position, or zero when there is no match.
+    pub fn search_current_position(&self) -> usize {
+        self.search.position()
+    }
+
+    /// Total number of search matches.
+    pub fn search_total(&self) -> usize {
+        self.search.total()
+    }
+
+    /// Highlight ranges on `line` with whether each is the current match.
+    pub fn search_highlights(&self, line: usize) -> Vec<HighlightRange> {
+        self.search.highlights(line)
+    }
+
+    /// Move to the next match with wrap-around and scroll it into view.
+    pub fn next_match(&mut self) -> bool {
+        if !self.search.next() {
+            return false;
+        }
+        self.scroll_to_current_match();
+        true
+    }
+
+    /// Move to the previous match with wrap-around and scroll it into view.
+    pub fn previous_match(&mut self) -> bool {
+        if !self.search.previous() {
+            return false;
+        }
+        self.scroll_to_current_match();
+        true
+    }
+
+    /// Scroll the minimum amount needed to bring the current match into view.
+    fn scroll_to_current_match(&mut self) {
+        let Some(range) = self.search.current_match() else {
+            return;
+        };
+        let line = range.line;
+        let max = self.max_scroll();
+        if line < self.scroll || self.viewport == 0 {
+            self.scroll = line.min(max);
+        } else if line >= self.scroll.saturating_add(self.viewport) {
+            self.scroll = (line + 1 - self.viewport).min(max);
+        }
+        self.clamp();
     }
 
     fn ratio(&self) -> f32 {
@@ -1743,5 +1857,143 @@ mod tests {
                 .iter()
                 .any(|span| span.content.contains("Details"))
         );
+    }
+
+    fn searchable_note() -> String {
+        (0..40)
+            .map(|index| {
+                if matches!(index, 5 | 20 | 35) {
+                    format!("item {index:02} needle")
+                } else {
+                    format!("item {index:02}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    #[test]
+    fn reader_search_selects_from_live_anchor_and_scrolls_minimally() {
+        let (_temp, mut reader) = note(&searchable_note());
+        reader.resize(80, 6).expect("resize reader");
+        let first = content_line(&reader, "item 05 needle");
+        let second = content_line(&reader, "item 20 needle");
+        let third = content_line(&reader, "item 35 needle");
+
+        reader.scroll_to(first + 1);
+        reader.start_search();
+        assert!(reader.is_search_active());
+        assert!(reader.is_search_editing());
+
+        reader.update_search_query("NEEDLE");
+        assert_eq!(reader.search_query(), "NEEDLE");
+        assert_eq!(reader.search_total(), 3);
+        assert_eq!(reader.search_current_position(), 2);
+        assert_eq!(reader.scroll() + reader.viewport - 1, second);
+
+        reader.confirm_search();
+        assert!(!reader.is_search_editing());
+        assert!(reader.is_search_active());
+        assert_eq!(reader.search_current_position(), 2);
+
+        assert!(reader.next_match());
+        assert_eq!(reader.search_current_position(), 3);
+        assert_eq!(reader.scroll() + reader.viewport - 1, third);
+
+        assert!(reader.next_match());
+        assert_eq!(reader.search_current_position(), 1);
+        assert_eq!(reader.scroll(), first);
+
+        assert!(reader.previous_match());
+        assert_eq!(reader.search_current_position(), 3);
+        assert_eq!(reader.scroll() + reader.viewport - 1, third);
+
+        let scroll = reader.scroll();
+        reader.clear_search();
+        assert!(!reader.is_search_active());
+        assert_eq!(reader.search_query(), "");
+        assert_eq!(reader.search_total(), 0);
+        assert_eq!(reader.scroll(), scroll);
+    }
+
+    #[test]
+    fn reader_search_empty_query_and_no_matches_do_not_scroll() {
+        let (_temp, mut reader) = note(&searchable_note());
+        reader.resize(80, 6).expect("resize reader");
+        reader.scroll_to(8);
+
+        reader.start_search();
+        reader.update_search_query("");
+        assert_eq!(reader.search_total(), 0);
+        assert_eq!(reader.search_current_position(), 0);
+        assert_eq!(reader.scroll(), 8);
+
+        reader.update_search_query("absent");
+        assert_eq!(reader.search_total(), 0);
+        assert_eq!(reader.scroll(), 8);
+        assert!(!reader.next_match());
+        assert!(!reader.previous_match());
+
+        reader.cancel_search();
+        assert!(!reader.is_search_active());
+        assert_eq!(reader.scroll(), 8);
+    }
+
+    #[test]
+    fn reader_search_query_is_not_trimmed_and_highlights_current() {
+        let (_temp, mut reader) = note("alpha beta\n\nalpha beta\n");
+        reader.start_search();
+        reader.update_search_query(" ");
+
+        assert_eq!(reader.search_total(), 2);
+        assert_eq!(reader.search_query(), " ");
+        let line = content_line(&reader, "alpha beta");
+        let highlights = reader.search_highlights(line);
+        assert_eq!(highlights.len(), 1);
+        assert!(highlights[0].current);
+        assert!(highlights[0].start < highlights[0].end);
+    }
+
+    #[test]
+    fn reader_search_recomputes_on_reload_and_resize() {
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let path = temp.path().join("note.md");
+        fs::write(&path, "Alpha needle\n\nMiddle\n\nBeta needle\n").expect("write note");
+        let mut reader = Reader::open(&path, 80, 4, None, ImageStore::new()).expect("open reader");
+
+        reader.start_search();
+        reader.update_search_query("needle");
+        reader.confirm_search();
+        assert!(reader.next_match());
+        let beta_line = content_line(&reader, "Beta needle");
+        assert_eq!(reader.search_current_position(), 2);
+
+        fs::write(
+            &path,
+            "Inserted header\n\nAlpha needle\n\nMiddle\n\nBeta needle\n",
+        )
+        .expect("rewrite note");
+        reader.reload().expect("reload");
+        assert_eq!(reader.search_query(), "needle");
+        assert_eq!(reader.search_total(), 2);
+        assert_eq!(reader.search_current_position(), 2);
+        let reloaded_beta = content_line(&reader, "Beta needle");
+        assert!(reloaded_beta > beta_line);
+        assert_eq!(reader.search_matches()[1].line, reloaded_beta);
+        assert!(!reader.is_search_editing());
+
+        let long_word = "needle".repeat(10);
+        fs::write(&path, format!("{long_word} needle\n")).expect("rewrite note");
+        reader.reload().expect("reload");
+        reader.resize(20, 4).expect("resize");
+        assert_eq!(reader.search_query(), "needle");
+        assert!(reader.search_total() >= 2);
+        let current = reader
+            .search()
+            .current_match()
+            .expect("current match survives reflow");
+        let line = reader.content().lines[current.line].clone();
+        let text = line_text(&line);
+        assert!(text[current.start..current.end].eq_ignore_ascii_case("needle"));
     }
 }
