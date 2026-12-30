@@ -391,6 +391,11 @@ impl CodeViewer {
         &self.lines
     }
 
+    /// Number of source lines in the file.
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
     /// First visible line.
     pub fn scroll(&self) -> usize {
         self.scroll
@@ -399,6 +404,20 @@ impl CodeViewer {
     /// Largest valid scroll offset, or zero when the file fits on screen.
     pub fn max_scroll(&self) -> usize {
         self.lines.len().saturating_sub(self.viewport)
+    }
+
+    /// Inclusive one-based range of source lines currently visible, from
+    /// the first to the last line shown. Uses the scroll offset clamped to
+    /// [`Self::max_scroll`], matching how rendering skips lines. Returns
+    /// `None` for an empty file or a zero-height viewport.
+    pub fn visible_line_range(&self) -> Option<(usize, usize)> {
+        let count = self.line_count();
+        if count == 0 || self.viewport == 0 {
+            return None;
+        }
+        let first = self.scroll.min(self.max_scroll());
+        let end = first.saturating_add(self.viewport).min(count);
+        (first < end).then(|| (first + 1, end))
     }
 
     /// Scroll position as a whole percentage. A file that fits reads as 100%.
@@ -478,6 +497,37 @@ impl CodeViewer {
     /// Jump to a specific line, clamped to the scrollable range.
     pub fn scroll_to(&mut self, scroll: usize) {
         self.scroll = scroll.min(self.max_scroll());
+    }
+
+    /// Go to a one-based source line.
+    ///
+    /// `0` goes to the top, and any line past the last line — including a
+    /// saturated `usize::MAX` — goes to the bottom. A target already
+    /// visible leaves the viewport where it is; an offscreen target is
+    /// centered when possible and then clamped to the file boundaries.
+    /// Unlike [`Self::scroll_to`], which takes a zero-based scroll offset,
+    /// this takes a one-based source line. An empty file stays clamped at
+    /// the top.
+    pub fn go_to_line(&mut self, line: usize) {
+        self.clamp();
+        let count = self.line_count();
+        if count == 0 || line == 0 {
+            self.scroll = 0;
+            return;
+        }
+        if line > count {
+            self.scroll = self.max_scroll();
+            return;
+        }
+        let target = line - 1;
+        if let Some((first, last)) = self.visible_line_range()
+            && (first..=last).contains(&line)
+        {
+            return;
+        }
+        self.scroll = target
+            .saturating_sub(self.viewport / 2)
+            .min(self.max_scroll());
     }
 
     /// In-file search state over the rendered code lines.
@@ -751,6 +801,125 @@ mod tests {
         viewer.resize(20, 10);
         assert_eq!(viewer.max_scroll(), 10);
         assert_eq!(viewer.scroll(), 10);
+    }
+
+    fn write_numbered_lines(path: &Path, count: usize) {
+        fs::write(
+            path,
+            (1..=count)
+                .map(|n| format!("line {n}\n"))
+                .collect::<String>(),
+        )
+        .expect("write lines");
+    }
+
+    #[test]
+    fn line_count_and_visible_range_follow_scroll_and_viewport() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("lines.txt");
+        write_numbered_lines(&path, 20);
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+
+        assert_eq!(viewer.line_count(), 20);
+        // One-based lines: scroll offset 0 shows source lines 1..=5.
+        assert_eq!(viewer.visible_line_range(), Some((1, 5)));
+        // `scroll_to` stays zero-based: offset 10 shows lines 11..=15.
+        viewer.scroll_to(10);
+        assert_eq!(viewer.visible_line_range(), Some((11, 15)));
+        viewer.bottom();
+        assert_eq!(viewer.visible_line_range(), Some((16, 20)));
+        // A file that fits on screen reports every line.
+        viewer.resize(20, 20);
+        assert_eq!(viewer.visible_line_range(), Some((1, 20)));
+
+        let empty = temp.path().join("empty.txt");
+        fs::write(&empty, "").expect("write empty");
+        let viewer = CodeViewer::open(&empty, 5, &Theme::default()).expect("open empty");
+        assert_eq!(viewer.line_count(), 0);
+        assert_eq!(viewer.visible_line_range(), None);
+
+        let zero_viewport =
+            CodeViewer::open(&path, 0, &Theme::default()).expect("open zero viewport");
+        assert_eq!(zero_viewport.line_count(), 20);
+        assert_eq!(zero_viewport.visible_line_range(), None);
+    }
+
+    #[test]
+    fn go_to_line_handles_zero_visible_centered_and_clamped_targets() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("lines.txt");
+        write_numbered_lines(&path, 20);
+        let mut viewer = CodeViewer::open(&path, 5, &Theme::default()).expect("open");
+
+        // Already visible: no movement.
+        viewer.go_to_line(3);
+        assert_eq!(viewer.scroll(), 0);
+        viewer.scroll_to(6);
+        viewer.go_to_line(9);
+        assert_eq!(viewer.scroll(), 6);
+
+        // Zero goes to the top.
+        viewer.go_to_line(0);
+        assert_eq!(viewer.scroll(), 0);
+
+        // Offscreen targets are centered in the 5-row viewport.
+        viewer.go_to_line(12);
+        assert_eq!(viewer.scroll(), 9);
+        assert_eq!(viewer.visible_line_range(), Some((10, 14)));
+        viewer.scroll_to(10);
+        viewer.go_to_line(5);
+        assert_eq!(viewer.scroll(), 2);
+        assert_eq!(viewer.visible_line_range(), Some((3, 7)));
+
+        // Centering clamps at the file boundaries.
+        viewer.go_to_line(1);
+        assert_eq!(viewer.scroll(), 0);
+        viewer.go_to_line(20);
+        assert_eq!(viewer.scroll(), viewer.max_scroll());
+        assert_eq!(viewer.visible_line_range(), Some((16, 20)));
+
+        // Past the last line (including a saturated prefix) goes to the bottom.
+        viewer.top();
+        viewer.go_to_line(21);
+        assert_eq!(viewer.scroll(), viewer.max_scroll());
+        viewer.top();
+        viewer.go_to_line(usize::MAX);
+        assert_eq!(viewer.scroll(), viewer.max_scroll());
+    }
+
+    #[test]
+    fn go_to_line_is_clamped_for_empty_and_tiny_viewports() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("lines.txt");
+        write_numbered_lines(&path, 20);
+
+        // A one-row viewport shows only the target line.
+        let mut viewer = CodeViewer::open(&path, 1, &Theme::default()).expect("open");
+        viewer.go_to_line(7);
+        assert_eq!(viewer.scroll(), 6);
+        assert_eq!(viewer.visible_line_range(), Some((7, 7)));
+        viewer.go_to_line(0);
+        assert_eq!(viewer.scroll(), 0);
+
+        // A zero-height viewport shows nothing but still clamps like scroll.
+        let mut viewer = CodeViewer::open(&path, 0, &Theme::default()).expect("open");
+        assert_eq!(viewer.visible_line_range(), None);
+        viewer.go_to_line(7);
+        assert_eq!(viewer.scroll(), 6);
+        viewer.go_to_line(0);
+        assert_eq!(viewer.scroll(), 0);
+        viewer.go_to_line(usize::MAX);
+        assert_eq!(viewer.scroll(), viewer.max_scroll());
+
+        // Empty files stay clamped at the top for every target.
+        let empty = temp.path().join("empty.txt");
+        fs::write(&empty, "").expect("write empty");
+        let mut viewer = CodeViewer::open(&empty, 5, &Theme::default()).expect("open empty");
+        for line in [0, 1, 42, usize::MAX] {
+            viewer.go_to_line(line);
+            assert_eq!(viewer.scroll(), 0);
+            assert_eq!(viewer.visible_line_range(), None);
+        }
     }
 
     #[test]
