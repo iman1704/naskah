@@ -95,15 +95,40 @@ pub(crate) fn draw_header_bar(
     theme: &Theme,
     area: Rect,
 ) {
+    draw_header_bar_with_detail(frame, file_path, scroll_percent, None, theme, area);
+}
+
+/// Draw the shared header with an optional right-hand detail (`detail · percent`),
+/// falling back to the percentage alone or hiding it when space is tight.
+pub(crate) fn draw_header_bar_with_detail(
+    frame: &mut Frame,
+    file_path: &Path,
+    scroll_percent: u16,
+    right_detail: Option<&str>,
+    theme: &Theme,
+    area: Rect,
+) {
     if area.width == 0 {
         return;
     }
 
     let percent = format!("{scroll_percent}%");
-    let percent_width = UnicodeWidthStr::width(percent.as_str()) as u16;
-    let show_percent = area.width > percent_width + PERCENT_GAP;
-    let left_width = if show_percent {
-        area.width.saturating_sub(percent_width + PERCENT_GAP)
+    let right = match right_detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => {
+            let detailed = format!("{detail} · {percent}");
+            let detailed_width = UnicodeWidthStr::width(detailed.as_str()) as u16;
+            if area.width > detailed_width + PERCENT_GAP {
+                detailed
+            } else {
+                percent.clone()
+            }
+        }
+        None => percent,
+    };
+    let right_width = UnicodeWidthStr::width(right.as_str()) as u16;
+    let show_right = area.width > right_width + PERCENT_GAP;
+    let left_width = if show_right {
+        area.width.saturating_sub(right_width + PERCENT_GAP)
     } else {
         area.width
     };
@@ -130,15 +155,15 @@ pub(crate) fn draw_header_bar(
         },
     );
 
-    if show_percent {
-        let percent_area = Rect {
-            x: area.right().saturating_sub(percent_width),
-            width: percent_width,
+    if show_right {
+        let right_area = Rect {
+            x: area.right().saturating_sub(right_width),
+            width: right_width,
             ..area
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(percent, theme.summary())).alignment(Alignment::Right),
-            percent_area,
+            Paragraph::new(Span::styled(right, theme.summary())).alignment(Alignment::Right),
+            right_area,
         );
     }
 }

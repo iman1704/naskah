@@ -60,7 +60,7 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         line("enter / l / →", "read code or note", theme),
         line("j / k", "scroll code", theme),
         line("PgDn / PgUp", "page code", theme),
-        line("g / G", "top / bottom", theme),
+        line("g / G / <n>g", "top / bottom / line", theme),
         line("e", "edit in $EDITOR", theme),
         line("q / esc", "back to browser", theme),
     ]

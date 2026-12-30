@@ -61,6 +61,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.theme,
             error.as_deref(),
             search_view.as_ref(),
+            code::LineNavigation {
+                line_numbers: app.code_line_numbers,
+                highlighted_line: app.code_line_highlight(),
+                line_entry: app.code_line_entry.as_deref(),
+            },
             frame.area(),
         );
         return;
