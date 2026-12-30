@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use crossterm::event::{self, Event, KeyEventKind};
@@ -55,6 +55,7 @@ fn run() -> Result<(), Error> {
     let mut app = App::new(config.notes_dir, entries);
     app.set_wikilinks(wikilinks);
     app.code_extensions = config.code_extensions;
+    app.code_line_numbers = config.code_line_numbers;
     app.config_path = Some(config.config_path.clone());
     app.respect_gitignore = config.respect_gitignore;
     app.start_search_index();
@@ -312,6 +313,11 @@ fn run_terminal(
             app.refresh_reader_images();
             needs_redraw = true;
         }
+        // A go-to-line gutter highlight expires on its own deadline: clear
+        // it before drawing so the normal gutter returns without a keypress.
+        if app.expire_code_line_highlight(Instant::now()) {
+            needs_redraw = true;
+        }
         if needs_redraw {
             terminal.draw(|frame| ui::draw(frame, app))?;
             needs_redraw = false;
@@ -389,11 +395,17 @@ fn run_terminal(
         }
         apply_effects(app, effects, editor_command, link_opener, terminal, workers)?;
 
-        let timeout = if app.images.has_pending() {
+        let mut timeout = if app.images.has_pending() {
             IMAGE_POLL_TIMEOUT
         } else {
             POLL_TIMEOUT
         };
+        // Wake at the highlight deadline instead of overshooting it by up
+        // to a poll interval; a zero remaining means expire next pass.
+        // This only caps the existing timeout — no continuous redraw.
+        if let Some(remaining) = app.code_line_highlight_remaining() {
+            timeout = timeout.min(remaining);
+        }
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {

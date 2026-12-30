@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -300,6 +301,10 @@ impl App {
     /// binary/non-UTF-8, or over-cap files stay in the browser and report in
     /// the message row.
     pub(super) fn open_code(&mut self, path: &Path) {
+        // Opening or attempting another file always drops any pending
+        // go-to-line number and gutter highlight left by the previous viewer.
+        self.code_line_entry = None;
+        self.clear_code_line_highlight();
         match CodeViewer::open(
             path,
             code::content_height(self.terminal_height),
@@ -525,8 +530,12 @@ impl App {
     /// Code viewer keys: movement scrolls the highlighted file; `e` edits it
     /// in the external editor and returns to the viewer reloaded at the same
     /// position (keeping any search); `q`/`esc`/`h`/`left` return to the
-    /// browser with the cursor unchanged. Digits and `t` are ignored; Ctrl-C
-    /// still quits. A shown `error` clears on the next non-quit key.
+    /// browser with the cursor unchanged. Plain digits start a numeric
+    /// go-to-line entry (`<n>g`, `0g` top, out-of-range bottom; a confirmed
+    /// lowercase `<n>g` also highlights the resolved target line number for
+    /// 3 seconds when the gutter is enabled), `t` stays
+    /// ignored; Ctrl-C still quits. A shown `error` clears on the next
+    /// non-quit key.
     ///
     /// In-file search mirrors the reader: `/` opens the query prompt (also
     /// restarting one after a confirmed search), typing edits live, Enter
@@ -547,6 +556,58 @@ impl App {
             .is_some_and(|viewer| viewer.is_search_editing())
         {
             return self.handle_code_search_editing_key(key);
+        }
+
+        // A pending go-to-line number takes the next key: digits extend
+        // it, Backspace trims it, Esc cancels it, plain `g` jumps to the
+        // parsed line (overflow saturates to the bottom through
+        // `go_to_line`), plain `G` goes to the bottom, and any other key
+        // just cancels it without running its normal action. Ctrl-C quit
+        // above and the editing search prompt above keep their higher
+        // precedence, so digits typed into a `/` query never land here.
+        if self.code_line_entry.is_some() {
+            self.error = None;
+            let plain = super::prompt::is_typing(&key);
+            match key.code {
+                KeyCode::Char(character) if plain && character.is_ascii_digit() => {
+                    if let Some(entry) = self.code_line_entry.as_mut() {
+                        entry.push(character);
+                    }
+                }
+                KeyCode::Backspace => {
+                    let cleared = self.code_line_entry.as_mut().is_some_and(|entry| {
+                        entry.pop();
+                        entry.is_empty()
+                    });
+                    if cleared {
+                        self.code_line_entry = None;
+                    }
+                }
+                KeyCode::Esc => self.code_line_entry = None,
+                KeyCode::Char('g') if plain => {
+                    let entry = self.code_line_entry.take().unwrap_or_default();
+                    // Leading zeros parse fine; an overflowing number
+                    // saturates so `go_to_line` sends it to the bottom
+                    // instead of reporting an error.
+                    let line = entry.parse::<usize>().unwrap_or(usize::MAX);
+                    if let Some(viewer) = self.code_view.as_mut() {
+                        viewer.go_to_line(line);
+                    }
+                    // The confirmed jump highlights its resolved target line
+                    // number for 3 seconds (no state when the gutter is
+                    // disabled or the file is empty). Enter never confirms
+                    // here, and `<n>G` below deliberately does not set it.
+                    self.set_code_line_highlight(line, Instant::now());
+                }
+                KeyCode::Char('G') if plain => {
+                    self.code_line_entry = None;
+                    if let Some(viewer) = self.code_view.as_mut() {
+                        viewer.bottom();
+                    }
+                }
+                _ => self.code_line_entry = None,
+            }
+            return Vec::new();
         }
 
         if matches!(key.code, KeyCode::Esc) {
@@ -595,6 +656,17 @@ impl App {
             return Vec::new();
         }
 
+        // A plain digit starts a go-to-line number for `<n>g`; digits held
+        // with Ctrl/Alt/Cmd fall through ignored.
+        if let KeyCode::Char(character) = key.code
+            && character.is_ascii_digit()
+            && super::prompt::is_typing(&key)
+        {
+            self.error = None;
+            self.code_line_entry = Some(character.to_string());
+            return Vec::new();
+        }
+
         self.error = None;
         if matches!(key.code, KeyCode::Char('e')) && key.modifiers.is_empty() {
             let Some(viewer) = self.code_view.as_ref() else {
@@ -627,6 +699,8 @@ impl App {
     fn close_code_view(&mut self) {
         self.code_view = None;
         self.code_search_cursor = 0;
+        self.code_line_entry = None;
+        self.clear_code_line_highlight();
     }
 
     /// Open the cursor entry in the external editor. Like rename, editing is
@@ -695,6 +769,7 @@ fn is_quit_key(key: &KeyEvent) -> bool {
 mod tests {
     use super::*;
     use crate::browser::CodeExtensions;
+    use std::time::Duration;
 
     fn entry(name: &str, is_dir: bool) -> Entry {
         Entry {
@@ -811,5 +886,133 @@ mod tests {
             app.status.as_deref(),
             Some("nothing to ignore: select a code or text file")
         );
+    }
+
+    /// Build an app with a real open viewer over `lines` source lines, so
+    /// highlight resolution reads the actual line count.
+    fn app_with_code_viewer(lines: usize) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("main.py");
+        let code: String = (1..=lines).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, code).expect("write code");
+        let mut app = app_with(vec![entry("main.py", false)]);
+        app.open_code(&path);
+        (app, dir)
+    }
+
+    #[test]
+    fn code_line_highlight_expires_at_its_deadline_without_sleeping() {
+        let (mut app, _dir) = app_with_code_viewer(40);
+        let now = Instant::now();
+        app.set_code_line_highlight(12, now);
+
+        // Active before the deadline, with the full 3s remaining promptly
+        // after the jump instant.
+        assert_eq!(app.code_line_highlight_at(now), Some(12));
+        assert_eq!(
+            app.code_line_highlight_remaining_at(now),
+            Some(Duration::from_secs(3))
+        );
+        assert!(!app.expire_code_line_highlight(now + Duration::from_millis(1)));
+
+        // Just before the deadline it is still active; at/past it expires
+        // exactly once and stops reporting.
+        let before_deadline = now + Duration::from_secs(3) - Duration::from_millis(1);
+        assert_eq!(app.code_line_highlight_at(before_deadline), Some(12));
+        assert_eq!(
+            app.code_line_highlight_remaining_at(before_deadline),
+            Some(Duration::from_millis(1))
+        );
+        let at_deadline = now + Duration::from_secs(3);
+        assert_eq!(app.code_line_highlight_at(at_deadline), None);
+        assert_eq!(
+            app.code_line_highlight_remaining_at(at_deadline),
+            Some(Duration::ZERO)
+        );
+        assert!(app.expire_code_line_highlight(at_deadline));
+        assert_eq!(app.code_line_highlight_at(at_deadline), None);
+        assert!(!app.expire_code_line_highlight(at_deadline));
+        assert_eq!(app.code_line_highlight_remaining_at(at_deadline), None);
+    }
+
+    #[test]
+    fn code_line_highlight_replacement_moves_the_deadline() {
+        let (mut app, _dir) = app_with_code_viewer(40);
+        let start = Instant::now();
+        app.set_code_line_highlight(5, start);
+        let later = start + Duration::from_secs(2);
+        app.set_code_line_highlight(20, later);
+
+        // The first jump's deadline no longer applies; the new one does.
+        assert_eq!(
+            app.code_line_highlight_at(start + Duration::from_secs(3)),
+            Some(20)
+        );
+        assert_eq!(
+            app.code_line_highlight_at(later + Duration::from_secs(3) - Duration::from_millis(1)),
+            Some(20)
+        );
+        assert_eq!(
+            app.code_line_highlight_at(later + Duration::from_secs(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn code_line_highlight_is_not_created_with_the_gutter_disabled() {
+        let (mut app, _dir) = app_with_code_viewer(40);
+        app.code_line_numbers = false;
+        let now = Instant::now();
+
+        app.set_code_line_highlight(12, now);
+
+        assert_eq!(app.code_line_highlight_at(now), None);
+        assert_eq!(app.code_line_highlight_remaining_at(now), None);
+        assert!(!app.expire_code_line_highlight(now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn code_line_highlight_resolves_zero_and_out_of_range_targets() {
+        let (mut app, _dir) = app_with_code_viewer(40);
+        let now = Instant::now();
+
+        app.set_code_line_highlight(0, now);
+        assert_eq!(app.code_line_highlight_at(now), Some(1));
+
+        app.set_code_line_highlight(999, now);
+        assert_eq!(app.code_line_highlight_at(now), Some(40));
+
+        app.set_code_line_highlight(usize::MAX, now);
+        assert_eq!(app.code_line_highlight_at(now), Some(40));
+    }
+
+    #[test]
+    fn code_line_highlight_is_never_created_for_an_empty_file() {
+        let (mut app, _dir) = app_with_code_viewer(0);
+        let now = Instant::now();
+
+        app.set_code_line_highlight(1, now);
+
+        assert_eq!(app.code_line_highlight_at(now), None);
+        assert_eq!(app.code_line_highlight_remaining_at(now), None);
+    }
+
+    #[test]
+    fn a_failed_code_open_clears_the_highlight_even_without_a_viewer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("main.py");
+        std::fs::write(&path, "line 1\nline 2\n").expect("write code");
+        let mut app = app_with(vec![entry("main.py", false)]);
+        app.open_code(&path);
+        app.set_code_line_highlight(2, Instant::now());
+        assert!(app.code_line_highlight().is_some());
+
+        // Attempting a missing file clears the state even though no viewer
+        // replaces the (still open) previous one.
+        let missing = dir.path().join("missing.py");
+        app.open_code(&missing);
+
+        assert_eq!(app.code_line_highlight(), None);
+        assert_eq!(app.code_line_highlight_remaining(), None);
     }
 }

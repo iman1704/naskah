@@ -16,6 +16,7 @@ mod update;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::browser::{CodeExtensions, Entry};
 use crate::code::{self, CodeViewer};
@@ -89,6 +90,17 @@ pub enum ListRow {
     Entry(usize),
 }
 
+/// A go-to-line gutter highlight for the code viewer: the resolved
+/// one-based target line and the instant it expires. Kept private in `App`;
+/// the UI reads the line through `App::code_line_highlight`.
+#[derive(Debug, Clone, Copy)]
+struct CodeLineHighlight {
+    /// Resolved one-based target line of the confirmed `<n>g` jump.
+    line: usize,
+    /// When the highlight stops showing and the normal gutter returns.
+    deadline: Instant,
+}
+
 /// The browser and reader UI state.
 #[derive(Debug)]
 pub struct App {
@@ -116,6 +128,10 @@ pub struct App {
     pub code_view: Option<CodeViewer>,
     /// Non-markdown extensions listed in `FILES`; empty is markdown-only.
     pub code_extensions: CodeExtensions,
+    /// Whether the code viewer shows line numbers for code/text files; the
+    /// Markdown reader is unaffected. Defaults to `true` in `App::new`; the
+    /// binary assigns it from `Config::code_line_numbers`.
+    pub code_line_numbers: bool,
     /// Config file used to persist browser filter changes, when known.
     pub config_path: Option<PathBuf>,
     /// Whether `.gitignore` files under `root` hide entries from the browser,
@@ -151,6 +167,16 @@ pub struct App {
     /// confirms, cancels, clears, or the viewer closes or opens a file; the
     /// query and matches themselves live in the open `CodeViewer`.
     pub code_search_cursor: usize,
+    /// Digits typed in the code viewer for go-to-line navigation (`<n>g`);
+    /// `None` when no number is pending. Separate from the reader's
+    /// `link_entry`; reset whenever the viewer closes or another file opens.
+    pub code_line_entry: Option<String>,
+    /// Transient gutter highlight set by a confirmed lowercase `<n>g`
+    /// go-to-line jump: its resolved target line and 3-second deadline.
+    /// Private behind `code_line_highlight()`; set only by `<n>g` (never by
+    /// `<n>G`, standalone `g`/`G`/Home/End, or scrolling) and cleared when
+    /// the viewer closes or another code file opens or fails to open.
+    code_line_highlight_state: Option<CodeLineHighlight>,
     /// Process-wide image store the reader prefetches through. The event loop
     /// drains its completions and refreshes the open reader.
     pub images: ImageStore,
@@ -239,6 +265,7 @@ impl App {
             reader: None,
             code_view: None,
             code_extensions: CodeExtensions::markdown_only(),
+            code_line_numbers: true,
             config_path: None,
             respect_gitignore: false,
             history: None,
@@ -253,6 +280,8 @@ impl App {
             link_notice: None,
             reader_search_cursor: 0,
             code_search_cursor: 0,
+            code_line_entry: None,
+            code_line_highlight_state: None,
             images: ImageStore::shared(),
             image_picker: None,
             zellij_painter: false,
@@ -351,6 +380,92 @@ impl App {
             self.status = None;
             self.error = Some(error);
         }
+    }
+
+    /// Active go-to-line gutter highlight: the resolved one-based target
+    /// line from the last confirmed lowercase `<n>g` jump, while its
+    /// 3-second deadline has not passed. Returns `None` when no highlight
+    /// is active, when the deadline has been reached, or when line numbers
+    /// are disabled (`code_line_numbers == false` creates no state at all).
+    /// A line already on screen is still returned even if the jump did not
+    /// move the scroll offset.
+    pub fn code_line_highlight(&self) -> Option<usize> {
+        self.code_line_highlight_at(Instant::now())
+    }
+
+    /// Time-aware core of [`Self::code_line_highlight`] for controlled
+    /// (non-sleeping) tests.
+    fn code_line_highlight_at(&self, now: Instant) -> Option<usize> {
+        self.code_line_highlight_state
+            .filter(|highlight| now < highlight.deadline)
+            .map(|highlight| highlight.line)
+    }
+
+    /// Clear the go-to-line highlight if its deadline has arrived by `now`.
+    /// Returns `true` only when an active highlight was cleared because the
+    /// deadline was reached (the caller must redraw so the normal gutter
+    /// returns); returns `false` when nothing was active or the deadline
+    /// is still ahead.
+    pub fn expire_code_line_highlight(&mut self, now: Instant) -> bool {
+        let expired = self
+            .code_line_highlight_state
+            .is_some_and(|highlight| now >= highlight.deadline);
+        if expired {
+            self.code_line_highlight_state = None;
+        }
+        expired
+    }
+
+    /// Remaining time until the go-to-line highlight expires, for sizing
+    /// the event-loop poll timeout so expiry redraws at the deadline
+    /// rather than at the next plain poll. Returns `None` with no active
+    /// highlight and `Some(Duration::ZERO)` at or past the deadline (never
+    /// panicking) so a caller capping its timeout by this value wakes
+    /// immediately and lets `expire_code_line_highlight` clear the state.
+    pub fn code_line_highlight_remaining(&self) -> Option<Duration> {
+        self.code_line_highlight_remaining_at(Instant::now())
+    }
+
+    /// Time-aware core of [`Self::code_line_highlight_remaining`].
+    fn code_line_highlight_remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.code_line_highlight_state
+            .map(|highlight| highlight.deadline.saturating_duration_since(now))
+    }
+
+    /// Set (or replace) the go-to-line highlight after a confirmed
+    /// lowercase `<n>g` jump. `requested` is the parsed number; the
+    /// highlight stores the resolved target — the requested line clamped
+    /// into the open file (`0` -> line 1, out-of-range/overflow -> last
+    /// line) — even when that line was already visible and the scroll did
+    /// not move. No state is created when line numbers are disabled or the
+    /// file is empty. `now` is the jump instant; the deadline is
+    /// `now + 3s`.
+    fn set_code_line_highlight(&mut self, requested: usize, now: Instant) {
+        // Gutter disabled: the jump already happened normally, but no
+        // highlight state is created. This also drops any stale highlight
+        // left over from an enabled period, so it can never surface later.
+        if !self.code_line_numbers {
+            self.code_line_highlight_state = None;
+            return;
+        }
+        let Some(viewer) = self.code_view.as_ref() else {
+            self.code_line_highlight_state = None;
+            return;
+        };
+        let count = viewer.line_count();
+        self.code_line_highlight_state = (count > 0).then(|| {
+            let line = requested.clamp(1, count);
+            let deadline = now
+                .checked_add(Duration::from_secs(3))
+                .unwrap_or(Instant::now() + Duration::from_secs(3));
+            CodeLineHighlight { line, deadline }
+        });
+    }
+
+    /// Drop any go-to-line highlight (viewer close/open paths). Mirrors the
+    /// `code_line_entry` resets.
+    fn clear_code_line_highlight(&mut self) {
+        self.code_line_highlight_state = None;
     }
 
     /// Number of markdown notes in the current listing.
